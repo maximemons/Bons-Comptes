@@ -1,0 +1,52 @@
+rules_version = '2';
+
+// Chaque compte ne lit et n'écrit que ses propres amis, prêts, signatures et appareils.
+// La Cloud Function (Admin SDK) n'est pas soumise à ces règles.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+    function str(v, max) {
+      return v is string && v.size() <= max;
+    }
+
+    match /users/{uid} {
+      allow read, write: if isOwner(uid);
+
+      match /friends/{friendId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && str(request.resource.data.name, 80) && request.resource.data.name.size() > 0
+          && (!('email' in request.resource.data) || str(request.resource.data.email, 254));
+      }
+
+      match /loans/{loanId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid)
+          && request.resource.data.kind in ['loan', 'advance']
+          && request.resource.data.nature in ['item', 'money']
+          && request.resource.data.status in ['open', 'closed']
+          && str(request.resource.data.title, 120) && request.resource.data.title.size() > 0
+          && request.resource.data.amount is int && request.resource.data.amount >= 0
+          && request.resource.data.quantity is int && request.resource.data.quantity >= 1
+          && request.resource.data.returns is list;
+
+        // Photos et signatures (data URL), une par document
+        match /files/{fileId} {
+          allow read, delete: if isOwner(uid);
+          allow create, update: if isOwner(uid)
+            && request.resource.data.type in ['photo', 'signature']
+            && str(request.resource.data.data, 1000000);
+        }
+      }
+
+      // Jetons de notification push (un document par appareil)
+      match /devices/{deviceId} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && str(request.resource.data.token, 4096);
+      }
+    }
+  }
+}

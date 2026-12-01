@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#EDF0F5" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#10141C" media="(prefers-color-scheme: dark)">
+  <meta name="description" content="Bons Comptes : les prêts et avances à tes proches, objets ou argent, signés au départ et au retour.">
+  <title>Bons Comptes</title>
+
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="icon" type="image/png" href="./icons/icon-192.png">
+  <link rel="apple-touch-icon" href="./icons/icon-192.png">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Bons Comptes">
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Caveat:wght@500;700&family=Figtree:wght@400;500;600;700;800&family=Young+Serif&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+  <!-- Chargement -->
+  <div id="splash" class="splash" aria-hidden="true">
+    <svg class="brand-mark brand-mark--lg"><use href="#mark"/></svg>
+  </div>
+
+  <!-- Écran de connexion -->
+  <section id="login-screen" class="login hidden" aria-labelledby="login-title">
+    <div class="login-inner">
+      <svg class="brand-mark brand-mark--lg" aria-hidden="true"><use href="#mark"/></svg>
+      <div class="wordmark">
+        <h1 id="login-title" class="login-title">Bons Comptes</h1>
+        <p class="tagline">bons amis</p>
+      </div>
+      <p class="login-text">Ce que tu prêtes ou avances à tes proches, objets ou argent. Ils signent en partant, tu signes au retour.</p>
+
+      <button id="btn-login-google" class="btn btn-google" type="button">
+        <i class="fa-brands fa-google" aria-hidden="true"></i>
+        <span>Continuer avec Google</span>
+      </button>
+
+      <div class="or"><span>ou par e-mail</span></div>
+
+      <form id="email-form" class="email-form" novalidate>
+        <label class="field field--name hidden">
+          <span>Prénom</span>
+          <input name="name" type="text" autocomplete="given-name" maxlength="60">
+        </label>
+        <label class="field">
+          <span>E-mail</span>
+          <input name="email" type="email" autocomplete="email" required>
+        </label>
+        <label class="field">
+          <span>Mot de passe</span>
+          <input name="password" type="password" autocomplete="current-password" minlength="6" required>
+        </label>
+        <button class="btn btn-primary btn-block" type="submit" id="btn-email-submit">Se connecter</button>
+        <div class="email-links">
+          <button type="button" class="link-btn" id="btn-toggle-signup">Créer un compte</button>
+          <button type="button" class="link-btn" id="btn-reset">Mot de passe oublié</button>
+        </div>
+      </form>
+      <p id="login-error" class="login-error hidden" role="alert"></p>
+    </div>
+  </section>
+
+  <!-- Application -->
+  <div id="app" class="hidden">
+    <header class="topbar">
+      <button id="btn-back" class="icon-btn hidden" type="button" aria-label="Retour">
+        <i class="fa-solid fa-arrow-left"></i>
+      </button>
+      <a id="btn-home" class="topbar-brand" href="#/" aria-label="Accueil">
+        <svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg>
+      </a>
+      <div class="topbar-title">
+        <h1 id="topbar-title">Bons Comptes</h1>
+        <span id="topbar-kicker" class="topbar-kicker">bons amis</span>
+      </div>
+      <div id="topbar-actions" class="topbar-actions"></div>
+      <button id="btn-account" class="avatar-btn" type="button" aria-label="Mon compte">
+        <img id="user-avatar" alt="" referrerpolicy="no-referrer">
+        <i class="fa-solid fa-user"></i>
+      </button>
+    </header>
+
+    <main id="view" class="view" tabindex="-1"></main>
+
+    <button id="fab" class="add-btn hidden" type="button"></button>
+
+    <nav class="tabbar" aria-label="Navigation principale">
+      <a href="#/" data-tab="home"><i class="fa-solid fa-hand-holding-heart" aria-hidden="true"></i><span>En cours</span></a>
+      <a href="#/amis" data-tab="friends"><i class="fa-solid fa-user-group" aria-hidden="true"></i><span>Amis</span></a>
+      <a href="#/rendus" data-tab="closed"><i class="fa-solid fa-box-archive" aria-hidden="true"></i><span>Rendus</span></a>
+    </nav>
+  </div>
+
+  <div id="sheet-root"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <!-- Marque : un bon (ticket) avec un signe égal, les comptes sont à l'équilibre -->
+  <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="mark" viewBox="0 0 64 64">
+      <path class="mark-ticket" d="M12 14H52a6 6 0 0 1 6 6V26a6 6 0 0 0 0 12V44a6 6 0 0 1-6 6H12a6 6 0 0 1-6-6V38a6 6 0 0 0 0-12V20a6 6 0 0 1 6-6Z"/>
+      <rect class="mark-eq" x="21" y="25" width="22" height="4.5" rx="2.25"/>
+      <rect class="mark-eq" x="21" y="34.5" width="22" height="4.5" rx="2.25"/>
+    </symbol>
+  </svg>
+
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
