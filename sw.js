@@ -1,4 +1,4 @@
-// Service worker de Bons Comptes : rappels des retours en retard.
+// Service worker de Bons Comptes : rappels des retours en retard, appli hors ligne.
 //  - "push" : message envoyé chaque matin par la Cloud Function (Firebase Cloud Messaging) ;
 //  - "periodicsync" : Chrome/Android, appli installée, le navigateur réveille le SW de temps en temps ;
 //  - "notificationclick" : ouvre le prêt concerné.
@@ -6,11 +6,12 @@
 importScripts("./js/loans-core.js");
 
 const L = self.BCLoans;
-const SHELL = "bc-shell-v1";
+const SHELL = "bc-shell-v2";
 const SHELL_FILES = [
   "./", "./index.html", "./css/style.css", "./manifest.webmanifest", "./favicon.svg",
   "./js/app.js", "./js/firebase-config.js", "./js/loans-core.js", "./js/notifications.js",
-  "./js/signature-pad.js", "./js/images.js", "./icons/icon-192.png", "./icons/badge-96.png"
+  "./js/signature-pad.js", "./js/images.js", "./js/receipt-pdf.js", "./js/vendor/jspdf.umd.min.js",
+  "./icons/icon-192.png", "./icons/badge-96.png"
 ];
 
 self.addEventListener("install", e => {

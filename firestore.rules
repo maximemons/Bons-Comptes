@@ -26,6 +26,7 @@ service cloud.firestore {
         allow read, delete: if isOwner(uid);
         allow create, update: if isOwner(uid)
           && request.resource.data.kind in ['loan', 'advance']
+          && (!('direction' in request.resource.data) || request.resource.data.direction in ['lent', 'borrowed'])
           && request.resource.data.nature in ['item', 'money']
           && request.resource.data.status in ['open', 'closed']
           && str(request.resource.data.title, 120) && request.resource.data.title.size() > 0

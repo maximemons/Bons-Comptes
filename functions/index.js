@@ -1,6 +1,6 @@
 // Bons Comptes : rappel push quotidien des retours en retard.
-// Chaque matin à 9 h (Europe/Paris), on cherche les prêts ouverts dont la date de retour
-// est passée, on les regroupe par compte et on envoie un message aux appareils enregistrés
+// Chaque matin à 9 h (Europe/Paris), on cherche les prêts ouverts (consentis ou empruntés)
+// dont la date de retour est passée, on les regroupe par compte et on envoie un message aux appareils enregistrés
 // (users/{uid}/devices/{id}). Les jetons périmés sont supprimés au passage.
 // Nécessite l'offre Blaze (Cloud Scheduler) ; le reste de l'appli fonctionne sans.
 
@@ -37,9 +37,13 @@ function messageFor(loans, today) {
     const l = loans[0];
     const n = daysBetween(l.dueDay, today);
     const verb = l.nature === "money" ? "rembourser" : "rendre";
+    const late = `${n} jour${n > 1 ? "s" : ""}`;
+    const borrowed = l.direction === "borrowed";
     return {
-      title: `Retour en retard : ${l.title}`,
-      body: `${l.friendName || "Ton ami"} devait ${verb} depuis ${n} jour${n > 1 ? "s" : ""}. Reste ${fmtValue(l, remaining(l))}.`,
+      title: borrowed ? `À ${verb} : ${l.title}` : `Retour en retard : ${l.title}`,
+      body: borrowed
+        ? `Tu devais ${verb} à ${l.friendName || "ton ami"} depuis ${late}. Reste ${fmtValue(l, remaining(l))}.`
+        : `${l.friendName || "Ton ami"} devait ${verb} depuis ${late}. Reste ${fmtValue(l, remaining(l))}.`,
       url: `./#/l/${l.id}`,
       tag: "bc-late"
     };

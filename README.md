@@ -1,30 +1,39 @@
 # Bons Comptes
 
-*bons amis*
-
-Ce que tu prêtes ou avances à tes proches, objets ou argent. Ton ami signe en partant, tu signes au retour. Pensé pour le téléphone, installable comme une appli (PWA), même base technique que *Mes compteurs* : fichiers statiques, Firebase Auth + Firestore, service worker.
+Ce que tu prêtes à tes proches, et ce qu’ils te prêtent, objets ou argent. Celui qui reçoit signe au départ, celui qui récupère signe au retour. Pensé pour le téléphone, installable comme une appli (PWA), même base technique que *Mes compteurs* : fichiers statiques, Firebase Auth + Firestore, service worker.
 
 ## Les prêts
 
+- **Dans quel sens** : « Je prête » (on te doit) ou « J’emprunte » (tu dois, par exemple « je reçois en prêt 50 € de Léa »). Le sens est choisi en tête du formulaire « Nouveau prêt », ou depuis la fiche d’un ami (« Lui prêter », « Lui emprunter »). L’accueil affiche les deux soldes côte à côte : « On te doit » et « Tu dois » ; un appui sur l’un filtre la liste.
 - **Prêt ou avance** : un prêt revient (l’objet est rendu, la somme remboursée) ; une avance, c’est quand tu as payé ou fourni quelque chose pour quelqu’un.
 - **Objet ou argent** : un montant en euros, ou une quantité d’objets (1 par défaut, ou un lot : 6 chaises, 3 livres…).
-- **Indivisible ou en plusieurs fois** :
-  - *en une fois* : un seul bouton « Marquer comme rendu / remboursé » ;
-  - *en plusieurs fois* : chaque versement ou chaque partie rendue est enregistrée et signée séparément, la barre de progression suit le reste dû. Un objet seul (quantité 1) est toujours rendu en une fois.
+- **Remboursement en une ou plusieurs fois (argent seulement)** :
+  - *en une fois* : un seul bouton « Marquer comme remboursé » ;
+  - *en plusieurs fois* : chaque versement est enregistré et signé séparément, la barre de progression suit le reste dû.
+  - Les objets (seuls ou en lot) reviennent en une fois ; le choix n’est pas proposé. Les lots créés avant ce changement en plusieurs fois le restent.
 - **Description** : une photo (appareil photo ou galerie), un titre, des détails, la date du prêt et une **date de retour facultative** (raccourcis « Dans 1 semaine », « Dans 1 mois »).
 - **Ami** : choisi dans la liste d’amis (nom + e-mail), ou créé à la volée depuis le formulaire.
 
 ## Les signatures
 
-- **Au départ** : l’ami signe au doigt dans le cadre. Au-dessus, la phrase qu’il signe se met à jour en direct : « Alex reconnaît avoir reçu en prêt 120,50 € de la part de Maxime, à rembourser au plus tard le 8 décembre 2026. »
-- **Au retour** : dans l’autre sens, c’est toi qui signes : « Maxime confirme avoir récupéré 50,00 € de la part d’Alex. Il reste 70,50 €. »
+Celui qui reçoit signe au départ, celui qui récupère signe au retour :
+
+| | Je prête | J’emprunte |
+|---|---|---|
+| Départ | l’ami signe : « Alex reconnaît avoir reçu en prêt 120,50 € de la part de Maxime, à rembourser au plus tard le 8 décembre 2026. » | tu signes : « Maxime reconnaît avoir reçu en prêt 50,00 € de la part de Léa. » |
+| Retour | tu signes : « Maxime confirme avoir récupéré 50,00 € de la part d’Alex. Il reste 70,50 €. » | l’ami signe : « Léa confirme avoir récupéré 50,00 € de la part de Maxime, le compte est soldé. » |
+
 - Le texte signé est enregistré avec la signature, pour garder la trace exacte de ce qui a été accepté.
-- Chaque prêt a son **reçu** (départ, ligne perforée, retours signés), **imprimable** ou enregistrable en PDF via le bouton « Imprimer le reçu ».
-- **Envoyer le récap** ouvre un e-mail pré-rempli vers l’ami (si son e-mail est renseigné).
+- Chaque prêt a son **reçu** (départ, retours signés), téléchargeable en **PDF** (« Télécharger le reçu PDF ») ou imprimable.
+- **Envoyer le récap** ouvre un panneau avec le destinataire, le message modifiable et **le reçu PDF joint par défaut** (case « Joindre le reçu en PDF » cochée) :
+  - sur téléphone (et navigateurs qui savent partager des fichiers) : le partage natif ouvre l’appli d’e-mail avec le PDF en pièce jointe. Le partage ne peut pas remplir le destinataire : l’adresse de l’ami est copiée, il suffit de la coller ;
+  - ailleurs : le PDF est téléchargé et l’appli d’e-mail s’ouvre, pré-remplie ; il reste à glisser le fichier dans le message ;
+  - case décochée : e-mail pré-rempli sans pièce jointe, comme avant.
+- Le PDF est fabriqué dans le navigateur (jsPDF, embarqué dans `js/vendor`, mis en cache) : il fonctionne hors ligne et rien ne passe par un serveur tiers.
 
 ## Rappels de retard (notifications)
 
-Un prêt est en retard le lendemain de sa date de retour s’il reste quelque chose à rendre. Il apparaît alors en tête de l’accueil avec un tampon « Retard N j ».
+Un prêt est en retard le lendemain de sa date de retour s’il reste quelque chose à rendre, dans un sens comme dans l’autre : « Alex devait rendre depuis 3 jours » pour un prêt, « Tu devais rendre à Léa depuis 3 jours » pour un emprunt. Il apparaît alors en tête de l’accueil avec un tampon « Retard N j ».
 
 Activation : **Mon compte › Activer les notifications**. Au plus un rappel par jour et par appareil ; un rappel peut être coupé prêt par prêt (« Modifier › Me prévenir en cas de retard »).
 
@@ -43,6 +52,23 @@ Sur iPhone, les notifications web demandent iOS 16.4 ou plus et l’appli **ajou
 - Connexion **Google** ou **e-mail + mot de passe** (création de compte, mot de passe oublié).
 - Le nom affiché sur les reçus se change dans **Mon compte**.
 - Les données restent consultables hors connexion grâce au cache local de Firestore ; un prêt créé hors ligne est synchronisé au retour du réseau.
+
+## Charte graphique
+
+- **Logo** : deux cercles égaux qui se chevauchent. Vert, toi qui prêtes ; violet, toi qui empruntes ; au milieu, en encre, ce qui est partagé. Fichiers : `favicon.svg`, `favicon.ico`, `icons/`.
+- **Couleurs** : les deux couleurs du logo portent le sens partout (montants, cartes, soldes, reçu) ; le reste reste discret.
+
+  | Rôle | Clair | Sombre |
+  |---|---|---|
+  | Prêté (on te doit) | `#0B7A5E` | `#4CD3A9` |
+  | Emprunté (tu dois) | `#6A4BE0` | `#A891FF` |
+  | Encre, boutons principaux | `#1C2B25` | `#E8EFEA` |
+  | Fond | `#EEF2EE` | `#0F1513` |
+  | Surface | `#FFFFFF` | `#17201C` |
+  | Retard | `#C8372D` | `#FF7B70` |
+
+- **Typographie** : *Bricolage Grotesque* pour les titres et les montants, *Instrument Sans* pour le texte (Google Fonts).
+- **Formes** : boutons et filtres en pilule, cartes arrondies, vignettes rondes cerclées de la couleur du sens. Le reçu reste blanc même en mode sombre : c’est un document signé.
 
 ---
 
@@ -90,7 +116,9 @@ La clé `apiKey` d’une app web Firebase n’est pas un secret (elle identifie 
 index.html
 css/style.css
 js/firebase-config.js    configuration et initialisation Firebase, clé VAPID
-js/app.js                connexion, navigation, vues, formulaires, signatures, amis, compte
+js/app.js                connexion, navigation, vues, formulaires, signatures, amis, compte, récap
+js/receipt-pdf.js        reçu au format PDF (A4), généré dans le navigateur
+js/vendor/               jsPDF 4.2.1 (licence MIT), chargé à la première utilisation
 js/loans-core.js         calculs sur les prêts et rappels (commun appli / service worker)
 js/signature-pad.js      cadre de signature (doigt, stylet, souris), export PNG recadré
 js/images.js             réduction des photos dans le navigateur (JPEG < 900 Ko + miniature)
@@ -108,9 +136,10 @@ Données Firestore :
 
 ```
 users/{uid}/friends/{id}             nom, e-mail
-users/{uid}/loans/{id}               type (kind : "loan" | "advance"), nature ("item" | "money"),
+users/{uid}/loans/{id}               sens (direction : "lent" | "borrowed", absent = "lent"),
+                                     type (kind : "loan" | "advance"), nature ("item" | "money"),
                                      titre, détails, montant (amount, centimes) ou quantité,
-                                     en plusieurs fois (divisible), ami (friendId + nom/e-mail recopiés),
+                                     en plusieurs fois (divisible, argent seulement), ami (friendId + nom/e-mail recopiés),
                                      date du prêt (lentDay) et de retour (dueDay, "AAAA-MM-JJ" ou null),
                                      rappels (notify), photo (photoFileId + photoThumb),
                                      signature de départ (signOut : { fileId, signedBy, text, at }),

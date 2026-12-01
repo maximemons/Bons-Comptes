@@ -72,11 +72,16 @@
 
   const verbReturn = loan => (loan.nature === "money" ? "rembourser" : "rendre");
 
+  // Sens : "lent" (je prête, on me doit) ou "borrowed" (j'emprunte, je dois).
+  // Les prêts créés avant l'ajout du champ sont des prêts consentis.
+  const isBorrowed = loan => loan.direction === "borrowed";
+  const direction = loan => (isBorrowed(loan) ? "borrowed" : "lent");
+
   // Ce que la page transmet au service worker (pas de photo ni de signature)
   function slim(loan) {
     return {
       id: loan.id, title: loan.title, friendName: loan.friendName || "",
-      kind: loan.kind, nature: loan.nature, amount: loan.amount || 0, quantity: loan.quantity || 1,
+      kind: loan.kind, direction: direction(loan), nature: loan.nature, amount: loan.amount || 0, quantity: loan.quantity || 1,
       returns: (loan.returns || []).map(r => ({ value: r.value || 0 })),
       status: loan.status, dueDay: loan.dueDay || null, notify: loan.notify !== false
     };
@@ -95,11 +100,14 @@
     if (late.length === 1) {
       const l = late[0];
       const n = daysLate(l, now);
+      const since = `${n} jour${n > 1 ? "s" : ""}`;
       return {
-        title: `Retour en retard : ${l.title}`,
+        title: isBorrowed(l) ? `À ${verbReturn(l)} : ${l.title}` : `Retour en retard : ${l.title}`,
         options: {
           ...base,
-          body: `${l.friendName || "Ton ami"} devait ${verbReturn(l)} depuis ${n} jour${n > 1 ? "s" : ""}. Reste ${fmtValue(l, remaining(l))}.`,
+          body: isBorrowed(l)
+            ? `Tu devais ${verbReturn(l)} à ${l.friendName || "ton ami"} depuis ${since}. Reste ${fmtValue(l, remaining(l))}.`
+            : `${l.friendName || "Ton ami"} devait ${verbReturn(l)} depuis ${since}. Reste ${fmtValue(l, remaining(l))}.`,
           data: { url: `./#/l/${l.id}` }
         }
       };
@@ -152,6 +160,7 @@
     DAY, HOUR, fmtMoney, fmtInt,
     dayKey, dayToDate, addDaysKey, addMonthsKey, daysBetween,
     total, returnedValue, remaining, isOpen, isLate, daysLate, daysLeft, fmtValue, verbReturn, slim,
+    isBorrowed, direction,
     lateLoans, notificationFor, dueReminder,
     kvGet, kvSet
   };

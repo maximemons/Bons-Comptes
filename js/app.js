@@ -2,6 +2,7 @@ import { auth, db, googleProvider } from "./firebase-config.js";
 import "./loans-core.js";
 import { createSignaturePad } from "./signature-pad.js";
 import { prepareImage } from "./images.js";
+import { buildReceiptPdf } from "./receipt-pdf.js";
 import {
   notifStatus, enableNotifications, disableNotifications, testNotification, pushConfigured,
   syncLoans, stopNotificationsForLogout, setNotifUser, refreshPush, registration
@@ -25,7 +26,7 @@ const L = globalThis.BCLoans;
 const KINDS = { loan: "Prêt", advance: "Avance" };
 const NATURES = { item: "Objet", money: "Argent" };
 const FILTERS = [
-  ["all", "Tout"], ["money", "Argent"], ["item", "Objets"], ["loan", "Prêts"], ["advance", "Avances"]
+  ["all", "Tout"], ["lent", "Prêtés"], ["borrowed", "Empruntés"], ["money", "Argent"], ["item", "Objets"], ["advance", "Avances"]
 ];
 
 /* =========================================================
@@ -88,9 +89,55 @@ function loanIcon(loan) {
   return loan.nature === "money" ? "money-bill-wave" : "box-open";
 }
 
+/* Le sens d'un prêt : "lent" (je prête, on me doit) ou "borrowed" (j'emprunte, je dois) */
+const isBorrowed = loan => L.isBorrowed(loan);
+const dirClass = loan => `dir-${L.direction(loan)}`;
+const dirIcon = loan => (isBorrowed(loan) ? "arrow-down" : "arrow-up");
+
 function kindLabel(loan) {
-  if (loan.kind === "advance") return loan.nature === "money" ? "Avance d’argent" : "Avance";
+  const b = isBorrowed(loan);
+  if (loan.kind === "advance") return b ? "Avance reçue" : (loan.nature === "money" ? "Avance d’argent" : "Avance");
+  if (b) return loan.nature === "money" ? "Emprunt d’argent" : "Emprunt d’objet";
   return loan.nature === "money" ? "Prêt d’argent" : "Prêt d’objet";
+}
+
+// « Prêté à », « Avancé à », « Emprunté à », « Avancé par », suivi du nom de l'ami
+function whoLabel(loan) {
+  if (isBorrowed(loan)) return loan.kind === "advance" ? "Avancé par" : "Emprunté à";
+  return loan.kind === "advance" ? "Avancé à" : "Prêté à";
+}
+
+function dirLabel(loan) {
+  if (isBorrowed(loan)) return loan.kind === "advance" ? "On t’a avancé" : "Tu as emprunté";
+  return loan.kind === "advance" ? "Tu as avancé" : "Tu as prêté";
+}
+
+// Qui doit (et signe au départ), qui récupère (et signe au retour)
+function parties(loan, friend) {
+  const me = myName();
+  return isBorrowed(loan) ? { debtor: me, creditor: friend } : { debtor: friend, creditor: me };
+}
+
+function departureText(loan, friend, what, due = "") {
+  const { debtor, creditor } = parties(loan, friend);
+  return loan.kind === "advance"
+    ? `${debtor} reconnaît que ${creditor} lui a avancé ${what}${due}.`
+    : `${debtor} reconnaît avoir reçu en prêt ${what} de la part de ${creditor}${due}.`;
+}
+
+function balanceLabel(loan) {
+  return isBorrowed(loan) ? "Tu dois encore" : "On te doit encore";
+}
+
+function dueLine(loan) {
+  if (!loan.dueDay) return "Pas de date de retour";
+  if (L.isLate(loan)) return `Devait être ${loan.nature === "money" ? "remboursé" : "rendu"} le ${fmtDay(loan.dueDay)}`;
+  return `À ${L.verbReturn(loan)} le ${fmtDay(loan.dueDay)}${L.daysLeft(loan) === 0 ? " (aujourd’hui)" : ""}`;
+}
+
+function returnModeLabel(loan) {
+  if (loan.nature === "money") return loan.divisible ? "Remboursement en plusieurs fois" : "Remboursement en une fois";
+  return loan.divisible ? "Retour en plusieurs fois" : "Retour en une fois";
 }
 
 // Ce que l'on a prêté, en une expression : « 60,00 € », « la perceuse », « 3 × Chaises »
@@ -188,9 +235,9 @@ function confirmSheet({ title, text, confirm = "Confirmer", danger = false }) {
    Petits composants de formulaire
    ========================================================= */
 
-function seg(name, opts, value) {
-  return `<div class="seg" role="radiogroup">${opts.map(([v, label, icon]) => `
-    <label class="seg-opt">
+function seg(name, opts, value, cls = "") {
+  return `<div class="seg ${cls}" role="radiogroup">${opts.map(([v, label, icon, optCls = ""]) => `
+    <label class="seg-opt ${optCls}">
       <input type="radio" name="${name}" value="${v}" ${v === value ? "checked" : ""}>
       <span>${icon ? `<i class="fa-solid fa-${icon}" aria-hidden="true"></i>` : ""}<span data-label="${v}">${esc(label)}</span></span>
     </label>`).join("")}</div>`;
@@ -477,7 +524,6 @@ function rerender() {
 function setTopbar({ title, kicker = "", back = false, tab = null, fab = null }) {
   $("#topbar-title").textContent = title;
   $("#topbar-kicker").textContent = kicker;
-  $("#topbar-kicker").classList.toggle("is-tagline", kicker === "bons amis");
   $("#btn-back").classList.toggle("hidden", !back);
   $("#btn-home").classList.toggle("hidden", back);
   $$(".tabbar a").forEach(a => a.classList.toggle("is-active", a.dataset.tab === tab));
@@ -499,7 +545,7 @@ function render() {
   state.route = route;
   const view = $("#view");
   if (!dataReady()) {
-    setTopbar({ title: "Bons Comptes", kicker: "bons amis" });
+    setTopbar({ title: "Bons Comptes" });
     view.innerHTML = `<div class="loading"><svg class="brand-mark brand-mark--lg"><use href="#mark"/></svg></div>`;
     return;
   }
@@ -537,7 +583,7 @@ function dueChip(loan) {
   }
   if (!loan.dueDay) return "";
   const left = L.daysLeft(loan);
-  if (left < 0) return `<span class="stamp stamp--late">Retard ${L.fmtInt(-left)} j</span>`;
+  if (left < 0) return `<span class="chip chip--late">Retard ${L.fmtInt(-left)} j</span>`;
   if (left === 0) return `<span class="chip chip--soon">À ${L.verbReturn(loan)} aujourd’hui</span>`;
   if (left <= 3) return `<span class="chip chip--soon">Retour le ${fmtDayShort(loan.dueDay)}</span>`;
   return `<span class="chip">Retour le ${fmtDayShort(loan.dueDay)}</span>`;
@@ -552,17 +598,17 @@ function loanCard(loan) {
   const open = L.isOpen(loan);
   const rem = L.remaining(loan);
   const tot = L.total(loan);
-  const who = `${loan.kind === "advance" ? "Avancé à" : "Prêté à"} ${friendName(loan)}`;
+  const who = `${whoLabel(loan)} <b>${esc(friendName(loan))}</b>`;
   let value;
   if (!open) value = `<strong>${esc(L.fmtValue(loan, tot))}</strong>`;
   else if (loan.nature === "money") value = `<strong>${esc(L.fmtMoney(rem))}</strong>${rem !== tot ? `<small>sur ${esc(L.fmtMoney(tot))}</small>` : ""}`;
   else value = tot > 1 ? `<strong>${L.fmtInt(rem)}</strong><small>sur ${L.fmtInt(tot)}</small>` : "";
   return `
-    <a class="loan-card ${L.isLate(loan) ? "is-late" : ""} ${open ? "" : "is-closed"}" href="#/l/${encodeURIComponent(loan.id)}">
+    <a class="loan-card ${dirClass(loan)} ${L.isLate(loan) ? "is-late" : ""} ${open ? "" : "is-closed"}" href="#/l/${encodeURIComponent(loan.id)}">
       ${loanThumb(loan)}
       <span class="loan-main">
         <span class="loan-title">${esc(loan.title)}</span>
-        <span class="loan-who">${esc(who)}</span>
+        <span class="loan-who">${who}</span>
         ${dueChip(loan)}
       </span>
       <span class="loan-value">${value}</span>
@@ -578,6 +624,7 @@ const sortOpen = (a, b) => {
 function matchFilter(loan, f) {
   if (f === "all") return true;
   if (f === "money" || f === "item") return loan.nature === f;
+  if (f === "lent" || f === "borrowed") return L.direction(loan) === f;
   return loan.kind === f;
 }
 
@@ -585,29 +632,42 @@ function matchFilter(loan, f) {
    Vue : en cours
    ========================================================= */
 
-function overviewSentence(open) {
-  if (!open.length) return "";
-  const money = open.filter(l => l.nature === "money").reduce((s, l) => s + L.remaining(l), 0);
-  const items = open.filter(l => l.nature === "item").reduce((s, l) => s + L.remaining(l), 0);
-  const people = new Set(open.map(l => l.friendId)).size;
-  const parts = [];
-  if (money) parts.push(L.fmtMoney(money));
-  if (items) parts.push(`${L.fmtInt(items)} ${plural(items, "objet", "objets")}`);
-  return `${parts.join(" et ")} chez ${L.fmtInt(people)} ${plural(people, "personne", "personnes")}.`;
+// Ce qui reste dû dans un sens : somme d'argent, nombre d'objets, nombre de personnes
+function sums(list) {
+  return {
+    money: list.filter(l => l.nature === "money").reduce((s, l) => s + L.remaining(l), 0),
+    items: list.filter(l => l.nature === "item").reduce((s, l) => s + L.remaining(l), 0),
+    people: new Set(list.map(l => l.friendId)).size
+  };
+}
+
+function splitSide(dir, label, list) {
+  const t = sums(list);
+  const itemsText = n => `${L.fmtInt(n)} ${plural(n, "objet", "objets")}`;
+  const value = t.money ? L.fmtMoney(t.money) : t.items ? itemsText(t.items) : "Rien";
+  const extra = [];
+  if (t.money && t.items) extra.push(`et ${itemsText(t.items)}`);
+  if (t.people) extra.push(`${L.fmtInt(t.people)} ${plural(t.people, "personne", "personnes")}`);
+  return `
+    <button type="button" class="split-side dir-${dir} ${state.filter === dir ? "is-active" : ""}" data-filter="${state.filter === dir ? "all" : dir}" aria-pressed="${state.filter === dir}">
+      <span class="split-label"><i class="fa-solid fa-${dir === "lent" ? "arrow-up" : "arrow-down"}" aria-hidden="true"></i>${label}</span>
+      <strong class="split-value">${esc(value)}</strong>
+      <span class="split-extra">${esc(extra.join(", ") || (dir === "lent" ? "Personne ne te doit rien" : "Tu ne dois rien"))}</span>
+    </button>`;
 }
 
 function renderHome(view) {
   setTopbar({
-    title: "Bons Comptes", kicker: "bons amis", tab: "home",
-    fab: { icon: "plus", label: "Noter un prêt", action: () => (location.hash = "#/nouveau") }
+    title: "Bons Comptes", tab: "home",
+    fab: { icon: "plus", label: "Nouveau prêt", action: () => (location.hash = "#/nouveau") }
   });
   const open = state.loans.filter(L.isOpen);
   if (!open.length) {
     view.innerHTML = `
       <section class="empty">
-        <h2 class="display">Rien de prêté pour l’instant.</h2>
-        <p class="lead">Note ce que tu prêtes ou avances, objet ou argent. Ton ami signe en partant, tu signes au retour.</p>
-        <a class="btn btn-primary" href="#/nouveau"><i class="fa-solid fa-plus" aria-hidden="true"></i>Noter un prêt</a>
+        <h2 class="display">Aucun prêt en cours.</h2>
+        <p class="lead">Note ce que tu prêtes à tes proches et ce qu’ils te prêtent, objet ou argent. Celui qui reçoit signe au départ, celui qui récupère signe au retour.</p>
+        <a class="btn btn-primary" href="#/nouveau"><i class="fa-solid fa-plus" aria-hidden="true"></i>Nouveau prêt</a>
       </section>`;
     return;
   }
@@ -616,7 +676,10 @@ function renderHome(view) {
   const current = list.filter(l => !L.isLate(l)).sort(sortOpen);
 
   view.innerHTML = `
-    <p class="overview">${esc(overviewSentence(open))}</p>
+    <div class="split">
+      ${splitSide("lent", "On te doit", open.filter(l => !isBorrowed(l)))}
+      ${splitSide("borrowed", "Tu dois", open.filter(isBorrowed))}
+    </div>
     <div class="filters" role="tablist" aria-label="Filtrer">
       ${FILTERS.map(([v, label]) => `<button type="button" role="tab" class="filter ${state.filter === v ? "is-active" : ""}" aria-selected="${state.filter === v}" data-filter="${v}">${label}</button>`).join("")}
     </div>
@@ -658,13 +721,19 @@ function renderClosed(view) {
 
 function friendOwes(friendId) {
   const open = state.loans.filter(l => l.friendId === friendId && L.isOpen(l));
-  const money = open.filter(l => l.nature === "money").reduce((s, l) => s + L.remaining(l), 0);
-  const items = open.filter(l => l.nature === "item").reduce((s, l) => s + L.remaining(l), 0);
-  const late = open.some(l => L.isLate(l));
-  const parts = [];
-  if (money) parts.push(L.fmtMoney(money));
-  if (items) parts.push(`${L.fmtInt(items)} ${plural(items, "objet", "objets")}`);
-  return { open, text: parts.join(" et "), late };
+  const text = list => {
+    const t = sums(list);
+    const parts = [];
+    if (t.money) parts.push(L.fmtMoney(t.money));
+    if (t.items) parts.push(`${L.fmtInt(t.items)} ${plural(t.items, "objet", "objets")}`);
+    return parts.join(" et ");
+  };
+  return {
+    open,
+    owesMe: text(open.filter(l => !isBorrowed(l))),
+    iOwe: text(open.filter(isBorrowed)),
+    late: open.some(l => L.isLate(l))
+  };
 }
 
 function renderFriends(view) {
@@ -677,7 +746,7 @@ function renderFriends(view) {
     view.innerHTML = `
       <section class="empty">
         <h2 class="display">Ta liste d’amis est vide.</h2>
-        <p class="lead">Ajoute les proches à qui tu prêtes. Leur e-mail sert à leur envoyer le récap d’un prêt.</p>
+        <p class="lead">Ajoute les proches à qui tu prêtes et qui te prêtent. Leur e-mail sert à leur envoyer le récap d’un prêt.</p>
         <button class="btn btn-primary" type="button" data-add><i class="fa-solid fa-user-plus" aria-hidden="true"></i>Ajouter un ami</button>
       </section>`;
     $("[data-add]", view).addEventListener("click", () => openFriendSheet());
@@ -692,7 +761,12 @@ function renderFriends(view) {
           <span class="friend-name">${esc(f.name)}</span>
           <span class="friend-mail">${esc(f.email || "Pas d’e-mail")}</span>
         </span>
-        <span class="friend-owes">${o.text ? esc(o.text) : `<span class="muted">Rien en cours</span>`}${o.late ? `<span class="stamp stamp--late stamp--sm">Retard</span>` : ""}</span>
+        <span class="friend-owes">
+          ${o.owesMe ? `<span class="dir-lent">Te doit ${esc(o.owesMe)}</span>` : ""}
+          ${o.iOwe ? `<span class="dir-borrowed">Tu lui dois ${esc(o.iOwe)}</span>` : ""}
+          ${!o.owesMe && !o.iOwe ? `<span class="muted">Rien en cours</span>` : ""}
+          ${o.late ? `<span class="stamp stamp--late stamp--sm">Retard</span>` : ""}
+        </span>
       </button>`;
   }).join("")}</div>`;
   $$("[data-friend]", view).forEach(b => b.addEventListener("click", () => openFriendSheet(friendById(b.dataset.friend))));
@@ -702,24 +776,28 @@ function renderFriends(view) {
    Vue : nouveau prêt (avec signature de l'ami)
    ========================================================= */
 
-function divisibleLabels(nature) {
-  return nature === "money"
-    ? { once: "Remboursé en une fois", several: "En plusieurs fois" }
-    : { once: "Rendu en une fois", several: "En plusieurs fois" };
-}
+// Le remboursement en plusieurs fois ne concerne que l'argent
+const DIVISIBLE_OPTS = [["once", "En une fois"], ["several", "En plusieurs fois"]];
+const DIR_OPTS = [["lent", "Je prête", "arrow-up", "dir-lent"], ["borrowed", "J’emprunte", "arrow-down", "dir-borrowed"]];
 
 function renderNew(view, route) {
   setTopbar({ title: "Nouveau prêt", kicker: "à faire signer", back: true });
   const today = L.dayKey();
   const preFriend = route.query.get("ami") || "";
-  const lbl = divisibleLabels("item");
+  const preDir = route.query.get("sens") === "emprunt" ? "borrowed" : "lent";
 
   view.innerHTML = `
-    <form class="loan-form" novalidate>
+    <form class="loan-form dir-${preDir}" novalidate>
       <fieldset class="form-block">
-        <legend class="form-title">Ce que tu donnes</legend>
+        <legend class="form-title">Dans quel sens</legend>
+        ${seg("direction", DIR_OPTS, preDir, "seg--dir")}
+        <p class="hint" data-dir-hint></p>
+      </fieldset>
+
+      <fieldset class="form-block">
+        <legend class="form-title" data-what-title>Ce que tu prêtes</legend>
         ${seg("kind", [["loan", "Prêt", "hand-holding-heart"], ["advance", "Avance", "hand-holding-dollar"]], "loan")}
-        <p class="hint" data-kind-hint>Un prêt revient : l’objet est rendu, la somme remboursée.</p>
+        <p class="hint" data-kind-hint></p>
         ${seg("nature", [["item", "Objet", "box-open"], ["money", "Argent", "euro-sign"]], "item")}
       </fieldset>
 
@@ -733,15 +811,15 @@ function renderNew(view, route) {
             <span class="input-suffix"><input name="amount" inputmode="decimal" placeholder="0,00" autocomplete="off"><i>€</i></span></label>
           <label class="field field--qty"><span>Quantité</span><input name="quantity" type="number" min="1" max="9999" step="1" value="1" inputmode="numeric"></label>
         </div>
-        <div class="field">
-          <span>Retour</span>
-          ${seg("divisible", [["once", lbl.once], ["several", lbl.several]], "once")}
+        <div class="field field--divisible hidden">
+          <span>Remboursement</span>
+          ${seg("divisible", DIVISIBLE_OPTS, "once")}
           <p class="hint" data-div-hint></p>
         </div>
       </fieldset>
 
       <fieldset class="form-block">
-        <legend class="form-title">À qui</legend>
+        <legend class="form-title" data-who-title>À qui</legend>
         <label class="field"><span>Ami</span>${friendSelect(preFriend)}</label>
         <div class="row">
           <label class="field"><span>Date du prêt</span><input name="lentDay" type="date" value="${today}" max="${today}" required></label>
@@ -756,7 +834,7 @@ function renderNew(view, route) {
 
       <fieldset class="form-block form-block--sign">
         <legend class="form-title">Signature au départ</legend>
-        <p class="hint">Tends le téléphone à ton ami : il signe dans le cadre pour confirmer ce qu’il reçoit.</p>
+        <p class="hint" data-sign-hint></p>
         ${signatureBlock("sign-out", "ton ami")}
       </fieldset>
 
@@ -772,47 +850,56 @@ function renderNew(view, route) {
   const val = () => {
     const nature = radioValue(form, "nature");
     return {
+      direction: radioValue(form, "direction"),
       kind: radioValue(form, "kind"),
       nature,
       title: form.title.value.trim(),
       amount: parseAmount(form.amount.value),
       quantity: Math.max(1, Math.floor(Number(form.quantity.value) || 1)),
-      divisible: radioValue(form, "divisible") === "several",
+      divisible: nature === "money" && radioValue(form, "divisible") === "several",
       friend: readFriend(form),
       lentDay: form.lentDay.value || today,
       dueDay: form.dueDay.value || null
     };
   };
+  // Qui signe au départ : celui qui reçoit
+  const signerOf = v => (v.direction === "borrowed" ? myName() : (v.friend?.name || "ton ami"));
 
   function refresh() {
     const v = val();
-    $(".field--money", form).classList.toggle("hidden", v.nature !== "money");
-    $(".field--qty", form).classList.toggle("hidden", v.nature !== "item");
-    const l = divisibleLabels(v.nature);
-    $('[data-label="once"]', form).textContent = l.once;
-    $('[data-label="several"]', form).textContent = l.several;
-    const severalInput = $('input[name=divisible][value=several]', form);
-    const single = v.nature === "item" && v.quantity < 2;
-    severalInput.disabled = single;
-    if (single && severalInput.checked) $('input[name=divisible][value=once]', form).checked = true;
-    const div = radioValue(form, "divisible") === "several";
-    $("[data-div-hint]", form).textContent = single
-      ? "Un objet seul se rend en une fois. Indique une quantité pour un lot."
-      : div
-        ? (v.nature === "money" ? "Ton ami peut rembourser par morceaux : chaque versement est signé." : "Les éléments peuvent revenir petit à petit : chaque retour est signé.")
-        : (v.nature === "money" ? "La somme est remboursée en une seule fois." : "Tout revient en même temps.");
+    const borrowed = v.direction === "borrowed";
+    const friend = v.friend?.name || "ton ami";
+    form.classList.toggle("dir-lent", !borrowed);
+    form.classList.toggle("dir-borrowed", borrowed);
+
+    $("[data-dir-hint]", form).textContent = borrowed
+      ? "Un proche te confie quelque chose : tu signes en le recevant, il signe quand tu le lui rends."
+      : "Tu confies quelque chose à un proche : il signe en le recevant, tu signes quand il te le rend.";
+    $("[data-what-title]", form).textContent = borrowed ? "Ce que tu reçois" : "Ce que tu prêtes";
+    $("[data-who-title]", form).textContent = borrowed ? "De qui" : "À qui";
     $("[data-kind-hint]", form).textContent = v.kind === "advance"
-      ? "Une avance : tu as payé ou fourni quelque chose pour ton ami, il te le rend ensuite."
+      ? (borrowed
+        ? "Une avance : ton ami a payé ou fourni quelque chose pour toi, tu le lui rends ensuite."
+        : "Une avance : tu as payé ou fourni quelque chose pour ton ami, il te le rend ensuite.")
       : "Un prêt revient : l’objet est rendu, la somme remboursée.";
 
-    const who = v.friend?.name || "ton ami";
-    $("[data-who]", form).textContent = who;
+    const money = v.nature === "money";
+    $(".field--money", form).classList.toggle("hidden", !money);
+    $(".field--qty", form).classList.toggle("hidden", money);
+    $(".field--divisible", form).classList.toggle("hidden", !money);
+    $("[data-div-hint]", form).textContent = v.divisible
+      ? (borrowed ? "Tu peux rembourser par morceaux : chaque versement est signé." : "Ton ami peut rembourser par morceaux : chaque versement est signé.")
+      : "La somme est remboursée en une seule fois.";
+
+    const signer = signerOf(v);
+    $("[data-who]", form).textContent = signer;
+    $("[data-sign-hint]", form).textContent = borrowed
+      ? `C’est toi qui signes : tu confirmes ce que ${friend} te confie.`
+      : `Tends le téléphone à ${friend}, qui signe dans le cadre pour confirmer ce qui lui est confié.`;
     const loanish = { ...v, amount: Number.isFinite(v.amount) ? v.amount : 0, title: v.title || "…" };
-    const what = v.nature === "money" && !(v.amount > 0) ? "la somme indiquée" : whatText(loanish);
+    const what = money && !(v.amount > 0) ? "la somme indiquée" : whatText(loanish);
     const due = v.dueDay ? `, à ${L.verbReturn(v)} au plus tard le ${fmtDay(v.dueDay)}` : "";
-    $("[data-legend]", form).textContent = v.kind === "advance"
-      ? `${who} reconnaît que ${myName()} lui a avancé ${what}${due}.`
-      : `${who} reconnaît avoir reçu en prêt ${what} de la part de ${myName()}${due}.`;
+    $("[data-legend]", form).textContent = departureText(v, friend, what, due);
   }
 
   form.addEventListener("input", refresh);
@@ -829,14 +916,15 @@ function renderNew(view, route) {
   form.addEventListener("submit", async e => {
     e.preventDefault();
     const v = val();
+    const borrowed = v.direction === "borrowed";
     const fail = msg => { err.textContent = msg; err.classList.remove("hidden"); err.scrollIntoView({ block: "center", behavior: "smooth" }); };
     err.classList.add("hidden");
     if (photo.busy) return fail("La photo est encore en préparation, patiente une seconde.");
     if (!v.title) return fail("Donne un titre au prêt (ex. « Perceuse » ou « Avance resto »).");
-    if (v.nature === "money" && !(v.amount > 0)) return fail("Indique le montant prêté.");
-    if (!v.friend) return fail("Choisis l’ami à qui tu prêtes, ou ajoute-le.");
+    if (v.nature === "money" && !(v.amount > 0)) return fail(borrowed ? "Indique le montant reçu." : "Indique le montant prêté.");
+    if (!v.friend) return fail(borrowed ? "Choisis l’ami qui te prête, ou ajoute-le." : "Choisis l’ami à qui tu prêtes, ou ajoute-le.");
     if (v.dueDay && v.dueDay < v.lentDay) return fail("La date de retour doit venir après la date du prêt.");
-    if (pad.isEmpty()) return fail(`${v.friend.name} doit signer dans le cadre avant d’enregistrer.`);
+    if (pad.isEmpty()) return fail(borrowed ? "Signe dans le cadre avant d’enregistrer." : `${v.friend.name} doit signer dans le cadre avant d’enregistrer.`);
 
     const btn = $("button[type=submit]", form);
     btn.disabled = true;
@@ -854,13 +942,14 @@ function renderNew(view, route) {
         batch.set(fileDoc(loanId, photoFileId), { type: "photo", data: photo.image.full, createdAt: serverTimestamp() });
       }
       batch.set(userDoc("loans", loanId), {
+        direction: v.direction,
         kind: v.kind,
         nature: v.nature,
         title: v.title,
         description: form.description.value.trim(),
         amount: v.nature === "money" ? v.amount : 0,
         quantity: v.nature === "item" ? v.quantity : 1,
-        divisible: v.nature === "item" && v.quantity < 2 ? false : v.divisible,
+        divisible: v.divisible,
         friendId: v.friend.id,
         friendName: v.friend.name,
         friendEmail: v.friend.email || "",
@@ -869,7 +958,7 @@ function renderNew(view, route) {
         notify: true,
         photoFileId,
         photoThumb: photo.image?.thumb || null,
-        signOut: { fileId: sigId, signedBy: v.friend.name, text: $("[data-legend]", form).textContent, at: Date.now() },
+        signOut: { fileId: sigId, signedBy: signerOf(v), text: $("[data-legend]", form).textContent, at: Date.now() },
         returns: [],
         status: "open",
         closedAt: null,
@@ -907,28 +996,22 @@ function renderLoan(view, id) {
   const rem = L.remaining(loan);
   const back = tot - rem;
   const name = friendName(loan);
-  const email = friendEmail(loan);
   setTopbar({ title: loan.title, kicker: kindLabel(loan), back: true });
 
   const late = L.isLate(loan);
-  const left = L.daysLeft(loan);
-  let dueLine = "Pas de date de retour";
-  if (loan.dueDay) {
-    dueLine = late
-      ? `Devait être ${loan.nature === "money" ? "remboursé" : "rendu"} le ${fmtDay(loan.dueDay)}`
-      : `À ${L.verbReturn(loan)} le ${fmtDay(loan.dueDay)}${left === 0 ? " (aujourd’hui)" : ""}`;
-  }
   const pct = tot ? Math.round((back / tot) * 100) : 0;
   const returns = [...(loan.returns || [])].sort((a, b) => (a.at || 0) - (b.at || 0));
 
   view.innerHTML = `
+    <div class="${dirClass(loan)}">
     <section class="loan-hero">
       ${loan.photoFileId
         ? `<figure class="hero-photo is-loading"><img data-file="${esc(loan.id)}/${esc(loan.photoFileId)}" alt="Photo : ${esc(loan.title)}"></figure>`
-        : `<span class="hero-icon kind-${loan.kind}"><i class="fa-solid fa-${loanIcon(loan)}" aria-hidden="true"></i></span>`}
+        : `<span class="hero-icon"><i class="fa-solid fa-${loanIcon(loan)}" aria-hidden="true"></i></span>`}
       <div>
+        <span class="dir-pill"><i class="fa-solid fa-${dirIcon(loan)}" aria-hidden="true"></i>${esc(dirLabel(loan))}</span>
         <h2 class="display">${esc(loan.title)}</h2>
-        <p class="hero-who">${loan.kind === "advance" ? "Avancé à" : "Prêté à"} <strong>${esc(name)}</strong> le ${fmtDay(loan.lentDay)}</p>
+        <p class="hero-who">${esc(whoLabel(loan))} <strong>${esc(name)}</strong> le ${fmtDay(loan.lentDay)}</p>
         ${loan.description ? `<p class="lead">${esc(loan.description)}</p>` : ""}
       </div>
     </section>
@@ -936,17 +1019,17 @@ function renderLoan(view, id) {
     <section class="balance ${late ? "is-late" : ""} ${open ? "" : "is-closed"}">
       <div class="balance-head">
         <div>
-          <span class="balance-label">${open ? (loan.nature === "money" ? "Reste à rembourser" : "Reste à rendre") : "Soldé"}</span>
+          <span class="balance-label">${open ? esc(balanceLabel(loan)) : "Soldé"}</span>
           <strong class="balance-value">${esc(open ? L.fmtValue(loan, rem) : L.fmtValue(loan, tot))}</strong>
         </div>
         ${open ? (late ? `<span class="stamp stamp--late">Retard ${L.fmtInt(L.daysLate(loan))} j</span>` : "")
-               : `<span class="stamp stamp--done">Rendu</span>`}
+               : `<span class="stamp stamp--done"><i class="fa-solid fa-check" aria-hidden="true"></i>Rendu</span>`}
       </div>
       ${tot > 1 || loan.nature === "money" ? `<div class="bar" aria-hidden="true"><span style="width:${pct}%"></span></div>` : ""}
       <p class="balance-meta">
-        ${loan.divisible ? "En plusieurs fois" : (loan.nature === "money" ? "Remboursement en une fois" : "Retour en une fois")}.
+        ${esc(returnModeLabel(loan))}.
         ${back && open ? `Déjà ${loan.nature === "money" ? "remboursé" : "rendu"} : ${esc(L.fmtValue(loan, back))}.` : ""}
-        ${open ? esc(dueLine) + "." : ""}
+        ${open ? esc(dueLine(loan)) + "." : ""}
       </p>
       ${open ? `<button class="btn btn-primary btn-block" type="button" data-return>
           <i class="fa-solid fa-pen-nib" aria-hidden="true"></i>${loan.divisible ? "Enregistrer un retour" : (loan.nature === "money" ? "Marquer comme remboursé" : "Marquer comme rendu")}</button>` : ""}
@@ -955,15 +1038,15 @@ function renderLoan(view, id) {
     <article class="receipt" aria-label="Reçu">
       <header class="receipt-head">
         <svg class="brand-mark" aria-hidden="true"><use href="#mark"/></svg>
-        <div><strong>Bons Comptes</strong><span>bons amis</span></div>
-        <span class="receipt-ref">N° ${esc(loan.id.slice(-6).toUpperCase())}</span>
+        <strong>Bons Comptes</strong>
+        <span class="receipt-ref">N° ${esc(receiptRef(loan))}</span>
       </header>
 
       <section class="receipt-part">
         <h3>Départ</h3>
         <dl class="receipt-dl">
           <div><dt>Date</dt><dd>${fmtDay(loan.lentDay)}</dd></div>
-          <div><dt>${loan.kind === "advance" ? "Avancé à" : "Prêté à"}</dt><dd>${esc(name)}</dd></div>
+          <div><dt>${esc(whoLabel(loan))}</dt><dd>${esc(name)}</dd></div>
           <div><dt>${loan.nature === "money" ? "Montant" : "Objet"}</dt><dd>${esc(loan.nature === "money" ? L.fmtMoney(loan.amount) : (tot > 1 ? `${L.fmtInt(tot)} × ${loan.title}` : loan.title))}</dd></div>
           <div><dt>Retour prévu</dt><dd>${loan.dueDay ? fmtDay(loan.dueDay) : "Sans date"}</dd></div>
         </dl>
@@ -974,8 +1057,6 @@ function renderLoan(view, id) {
             <figcaption>Signé par ${esc(loan.signOut.signedBy)}</figcaption>
           </figure>` : ""}
       </section>
-
-      <div class="perf" aria-hidden="true"></div>
 
       <section class="receipt-part">
         <h3>Retour${returns.length > 1 ? "s" : ""}</h3>
@@ -996,44 +1077,225 @@ function renderLoan(view, id) {
     </article>
 
     <div class="loan-actions">
-      ${email ? `<a class="btn btn-ghost" href="${esc(mailtoFor(loan))}"><i class="fa-solid fa-envelope" aria-hidden="true"></i>Envoyer le récap à ${esc(name)}</a>` : ""}
+      <button class="btn btn-ghost btn-span" type="button" data-recap><i class="fa-solid fa-paper-plane" aria-hidden="true"></i>Envoyer le récap à ${esc(name)}</button>
+      <button class="btn btn-ghost" type="button" data-pdf><i class="fa-solid fa-file-pdf" aria-hidden="true"></i>Télécharger le reçu PDF</button>
       <button class="btn btn-ghost" type="button" data-print><i class="fa-solid fa-print" aria-hidden="true"></i>Imprimer le reçu</button>
       <button class="btn btn-ghost" type="button" data-edit><i class="fa-solid fa-pen" aria-hidden="true"></i>Modifier</button>
       <button class="btn btn-danger-ghost" type="button" data-delete><i class="fa-solid fa-trash" aria-hidden="true"></i>Supprimer</button>
+    </div>
     </div>`;
 
   $("[data-return]", view)?.addEventListener("click", () => openReturnSheet(loan));
+  $("[data-recap]", view).addEventListener("click", () => openRecapSheet(loan));
+  $("[data-pdf]", view).addEventListener("click", async e => {
+    const btn = e.currentTarget;
+    btn.disabled = true;
+    try { downloadBlob(await makePdf(loan), pdfFileName(loan)); }
+    catch (err) { console.error(err); toast("Le PDF n’a pas pu être créé. Réessaie une fois en ligne.", true); }
+    finally { btn.disabled = false; }
+  });
   $("[data-print]", view).addEventListener("click", () => window.print());
   $("[data-edit]", view).addEventListener("click", () => openEditSheet(loan));
   $("[data-delete]", view).addEventListener("click", () => deleteLoan(loan));
 }
 
-function mailtoFor(loan) {
+/* =========================================================
+   Reçu PDF et récap envoyé à l'ami
+   ========================================================= */
+
+const receiptRef = loan => loan.id.slice(-6).toUpperCase();
+
+function pdfFileName(loan) {
+  const slug = String(loan.title || "pret").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-zA-Z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "pret";
+  return `Bons-Comptes_${slug}_${receiptRef(loan)}.pdf`;
+}
+
+function makePdf(loan) {
+  const tot = L.total(loan);
+  const rem = L.remaining(loan);
+  const open = L.isOpen(loan);
+  const name = friendName(loan);
+  const rows = [
+    ["Date", fmtDay(loan.lentDay)],
+    [whoLabel(loan), name],
+    [loan.nature === "money" ? "Montant" : "Objet",
+      loan.nature === "money" ? L.fmtMoney(loan.amount) : (tot > 1 ? `${L.fmtInt(tot)} × ${loan.title}` : loan.title)],
+    ...(loan.nature === "money" ? [["Remboursement", loan.divisible ? "En plusieurs fois" : "En une fois"]] : []),
+    ["Retour prévu", loan.dueDay ? fmtDay(loan.dueDay) : "Sans date"]
+  ];
+  const returns = [...(loan.returns || [])].sort((a, b) => (a.at || 0) - (b.at || 0));
+  return buildReceiptPdf({
+    ref: receiptRef(loan),
+    borrowed: isBorrowed(loan),
+    dirLabel: dirLabel(loan),
+    title: loan.title,
+    subtitle: `${kindLabel(loan)}. ${whoLabel(loan)} ${name}.`,
+    photoFileId: loan.photoFileId || null,
+    rows,
+    description: loan.description || "",
+    closed: !open,
+    balanceLabel: open ? balanceLabel(loan) : "Soldé",
+    balanceValue: L.fmtValue(loan, open ? rem : tot),
+    balanceNote: open ? dueLine(loan) : (loan.closedAt ? `le ${fmtDay(L.dayKey(loan.closedAt))}` : ""),
+    signOut: loan.signOut ? { ...loan.signOut, on: loan.signOut.at ? fmtDay(L.dayKey(loan.signOut.at)) : "" } : null,
+    returns: returns.map(r => ({
+      value: L.fmtValue(loan, r.value), day: fmtDay(r.day), note: r.note || "",
+      text: r.text || "", fileId: r.fileId, signedBy: r.signedBy
+    })),
+    emptyReturns: `Pas encore ${loan.nature === "money" ? "remboursé" : "rendu"}.`,
+    generatedOn: fmtDay(L.dayKey()),
+    loadFile: fileId => loadFile(loan.id, fileId)
+  });
+}
+
+function downloadBlob(blob, fileName) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 60000);
+}
+
+const ATTACHMENT_LINE = "Le reçu signé est en pièce jointe (PDF).";
+
+function recapMessage(loan) {
   const name = friendName(loan);
   const rem = L.remaining(loan);
+  const borrowed = isBorrowed(loan);
   const verb = loan.kind === "advance" ? "avancé" : "prêté";
+  const due = loan.dueDay ? `, prévu pour le ${fmtDay(loan.dueDay)}` : "";
   const lines = [
     `Bonjour ${name},`,
     "",
-    `Petit récap de ce que je t’ai ${verb} le ${fmtDay(loan.lentDay)} : ${whatText(loan)}.`,
+    borrowed
+      ? `Petit récap de ce que tu m’as ${verb} le ${fmtDay(loan.lentDay)} : ${whatText(loan)}.`
+      : `Petit récap de ce que je t’ai ${verb} le ${fmtDay(loan.lentDay)} : ${whatText(loan)}.`,
     loan.description ? `(${loan.description})` : null,
     L.isOpen(loan)
-      ? `Il reste ${L.fmtValue(loan, rem)} à ${L.verbReturn(loan)}${loan.dueDay ? `, prévu pour le ${fmtDay(loan.dueDay)}` : ""}.`
+      ? (borrowed
+        ? `Il me reste ${L.fmtValue(loan, rem)} à te ${L.verbReturn(loan)}${due}.`
+        : `Il reste ${L.fmtValue(loan, rem)} à ${L.verbReturn(loan)}${due}.`)
       : "C’est tout bon, le compte est soldé. Merci !",
+    ATTACHMENT_LINE,
     "",
     "Les bons comptes font les bons amis 🙂",
     myName()
   ].filter(l => l !== null);
-  return `mailto:${encodeURIComponent(friendEmail(loan))}?subject=${encodeURIComponent(`Bons Comptes : ${loan.title}`)}&body=${encodeURIComponent(lines.join("\n"))}`;
+  return { subject: `Bons Comptes : ${loan.title}`, body: lines.join("\n") };
+}
+
+const mailto = (to, subject, body) =>
+  `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+
+function openRecapSheet(loan) {
+  const name = friendName(loan);
+  const msg = recapMessage(loan);
+  const fileName = pdfFileName(loan);
+  // Le partage natif est le seul moyen d'ouvrir un e-mail avec une pièce jointe depuis le web
+  const probe = new File([new Blob(["%PDF"], { type: "application/pdf" })], fileName, { type: "application/pdf" });
+  const canShareFile = !!navigator.canShare?.({ files: [probe] });
+  let pdf = null;
+
+  openSheet({
+    title: "Envoyer le récap",
+    wide: true,
+    body: `
+      <form class="recap-form" novalidate>
+        <label class="field"><span>À</span><input name="to" type="email" maxlength="254" value="${esc(friendEmail(loan))}" placeholder="E-mail de ${esc(name)}" autocomplete="off"></label>
+        <label class="field"><span>Message</span><textarea class="recap-text" name="text" maxlength="4000">${esc(msg.body)}</textarea></label>
+        <label class="check"><input type="checkbox" name="pdf" checked><span>Joindre le reçu en PDF</span></label>
+        <div class="recap-file" data-file-box>
+          <i class="fa-solid fa-file-pdf" aria-hidden="true"></i>
+          <div><strong>${esc(fileName)}</strong><span class="muted" data-file-state>Préparation du PDF…</span></div>
+        </div>
+        <p class="hint" data-send-hint></p>
+      </form>`,
+    footer: `<button class="btn btn-ghost" type="button" data-close>Annuler</button>
+             <button class="btn btn-primary" type="button" data-send><i class="fa-solid fa-paper-plane" aria-hidden="true"></i>Envoyer</button>`,
+    onMount(api) {
+      const form = $("form", api.el);
+      const sendBtn = $("[data-send]", api.el);
+      const fileState = $("[data-file-state]", form);
+      const withPdf = () => form.pdf.checked;
+
+      const update = () => {
+        $("[data-file-box]", form).classList.toggle("hidden", !withPdf());
+        sendBtn.disabled = withPdf() && !pdf;
+        const to = form.to.value.trim();
+        $("[data-send-hint]", form).textContent = !withPdf()
+          ? "Ton appli d’e-mail s’ouvre avec le message."
+          : canShareFile
+            ? `Le partage ouvre ton appli d’e-mail avec le PDF joint. Il ne remplit pas le destinataire${to ? ` : l’adresse de ${name} est copiée, colle-la dans le champ « À »` : ""}.`
+            : "Le PDF est téléchargé et ton appli d’e-mail s’ouvre : glisse le fichier dans le message.";
+      };
+      form.pdf.addEventListener("change", () => {
+        const t = form.text;
+        if (!withPdf()) t.value = t.value.replace(`\n${ATTACHMENT_LINE}`, "").replace(ATTACHMENT_LINE, "");
+        else if (!t.value.includes(ATTACHMENT_LINE)) {
+          t.value = t.value.includes("\n\nLes bons comptes")
+            ? t.value.replace("\n\nLes bons comptes", `\n${ATTACHMENT_LINE}\n\nLes bons comptes`)
+            : `${t.value}\n${ATTACHMENT_LINE}`;
+        }
+        update();
+      });
+      form.to.addEventListener("input", update);
+      update();
+
+      // Le PDF est préparé dès l'ouverture : le partage doit partir directement du clic
+      makePdf(loan).then(blob => {
+        pdf = blob;
+        fileState.textContent = `Reçu généré, ${Math.max(1, Math.round(blob.size / 1024))} Ko`;
+        update();
+      }).catch(err => {
+        console.error(err);
+        fileState.textContent = "Le PDF n’a pas pu être créé. Vérifie ta connexion, ou envoie le message seul.";
+        form.pdf.checked = false;
+        form.pdf.dispatchEvent(new Event("change"));
+      });
+
+      sendBtn.addEventListener("click", async () => {
+        const to = form.to.value.trim();
+        const text = form.text.value;
+        if (to && !validEmail(to)) { toast("Cette adresse e-mail n’est pas valide.", true); return; }
+        if (!withPdf()) {
+          location.href = mailto(to, msg.subject, text);
+          api.close();
+          return;
+        }
+        const file = new File([pdf], fileName, { type: "application/pdf" });
+        if (canShareFile && navigator.canShare({ files: [file] })) {
+          if (to) navigator.clipboard?.writeText(to).catch(() => {});
+          try {
+            await navigator.share({ files: [file], title: msg.subject, text });
+            api.close();
+            toast("Récap envoyé");
+          } catch (err) {
+            if (err.name !== "AbortError") { console.error(err); toast("Le partage a échoué. Réessaie.", true); }
+          }
+          return;
+        }
+        downloadBlob(pdf, fileName);
+        location.href = mailto(to, msg.subject, text);
+        toast("PDF téléchargé : glisse-le dans l’e-mail");
+        api.close();
+      });
+    }
+  });
 }
 
 /* =========================================================
-   Retour : le prêteur signe à son tour
+   Retour : celui qui récupère signe à son tour
    ========================================================= */
 
 function openReturnSheet(loan) {
   const rem = L.remaining(loan);
   const name = friendName(loan);
+  const borrowed = isBorrowed(loan);
+  const { debtor, creditor } = parties(loan, name);
   const today = L.dayKey();
   const partial = loan.divisible && rem > 1;
   const valueField = !partial
@@ -1043,19 +1305,22 @@ function openReturnSheet(loan) {
            <span class="input-suffix"><input name="value" inputmode="decimal" value="${amountInput(rem)}"><i>€</i></span></label>`
       : `<label class="field"><span>Nombre d’éléments rendus <em>(reste ${L.fmtInt(rem)})</em></span>
            <input name="value" type="number" min="1" max="${rem}" step="1" value="${rem}" inputmode="numeric"></label>`;
+  const what = loan.nature === "money" ? "la somme" : "ce qui est rendu";
 
   openSheet({
     title: loan.nature === "money" ? "Remboursement" : "Retour",
     wide: true,
     body: `
-      <form class="return-form" novalidate>
+      <form class="return-form ${dirClass(loan)}" novalidate>
         ${valueField}
         <div class="row">
           <label class="field"><span>Date</span><input name="day" type="date" value="${today}" min="${loan.lentDay}" max="${today}"></label>
         </div>
         <label class="field"><span>Note <em>(facultatif)</em></span><input name="note" maxlength="300" placeholder="Rendu en bon état, virement…"></label>
-        <p class="hint">C’est à toi de signer : tu confirmes avoir récupéré ${loan.nature === "money" ? "la somme" : "ce qui est rendu"}.</p>
-        ${signatureBlock("sign-back", myName())}
+        <p class="hint">${borrowed
+          ? `Tends le téléphone à ${esc(name)}, qui signe pour confirmer avoir récupéré ${what}.`
+          : `C’est à toi de signer : tu confirmes avoir récupéré ${what}.`}</p>
+        ${signatureBlock("sign-back", creditor)}
         <p class="form-error hidden" role="alert"></p>
       </form>`,
     footer: `<button class="btn btn-ghost" type="button" data-close>Annuler</button>
@@ -1071,10 +1336,10 @@ function openReturnSheet(loan) {
       const legend = () => {
         const v = readValue();
         const valid = Number.isFinite(v) && v > 0 && v <= rem;
-        const what = valid ? L.fmtValue(loan, v) : "…";
+        const shown = valid ? L.fmtValue(loan, v) : "…";
         const after = valid ? rem - v : rem;
         $("[data-legend]", form).textContent =
-          `${myName()} confirme avoir récupéré ${what} de la part de ${name}` +
+          `${creditor} confirme avoir récupéré ${shown} de la part de ${debtor}` +
           (valid && after > 0 ? `. Il reste ${L.fmtValue(loan, after)}.` : ", le compte est soldé.");
       };
       form.addEventListener("input", legend);
@@ -1086,11 +1351,11 @@ function openReturnSheet(loan) {
         const v = readValue();
         if (!Number.isFinite(v) || v <= 0) return fail("Indique ce qui est rendu.");
         if (v > rem) return fail(`C’est plus que ce qui reste (${L.fmtValue(loan, rem)}).`);
-        if (pad.isEmpty()) return fail("Signe dans le cadre pour confirmer le retour.");
+        if (pad.isEmpty()) return fail(borrowed ? `${name} doit signer dans le cadre pour confirmer le retour.` : "Signe dans le cadre pour confirmer le retour.");
         const fileId = newId();
         const ret = {
           id: newId(), day: form.day.value || today, at: Date.now(), value: v,
-          note: form.note.value.trim(), fileId, signedBy: myName(),
+          note: form.note.value.trim(), fileId, signedBy: creditor,
           text: $("[data-legend]", form).textContent
         };
         const closed = v >= rem;
@@ -1103,7 +1368,7 @@ function openReturnSheet(loan) {
           updatedAt: serverTimestamp()
         });
         batch.commit().catch(e => { console.error(e); toast("Enregistrement refusé par le serveur.", true); });
-        toast(closed ? "Compte soldé, merci les bons amis" : "Retour enregistré");
+        toast(closed ? "Compte soldé" : "Retour enregistré");
         api.close();
       });
     }
@@ -1120,23 +1385,23 @@ function openEditSheet(loan) {
     title: "Modifier le prêt",
     wide: true,
     body: `
-      <form class="edit-form" novalidate>
+      <form class="edit-form ${dirClass(loan)}" novalidate>
         ${seg("kind", [["loan", "Prêt", "hand-holding-heart"], ["advance", "Avance", "hand-holding-dollar"]], loan.kind)}
         ${photoPicker(loan.photoThumb || "")}
         <label class="field"><span>Titre</span><input name="title" maxlength="120" value="${esc(loan.title)}" required></label>
         <label class="field"><span>Détails</span><textarea name="description" rows="2" maxlength="1000">${esc(loan.description || "")}</textarea></label>
-        ${locked ? `<p class="hint">Le montant, la quantité et le mode de retour ne changent plus une fois un retour signé.</p>` :
+        ${locked ? `<p class="hint">Le montant, la quantité et le mode de remboursement ne changent plus une fois un retour signé.</p>` :
           loan.nature === "money"
             ? `<label class="field"><span>Montant</span><span class="input-suffix"><input name="amount" inputmode="decimal" value="${amountInput(loan.amount)}"><i>€</i></span></label>`
             : `<label class="field"><span>Quantité</span><input name="quantity" type="number" min="1" max="9999" value="${loan.quantity || 1}"></label>`}
-        ${locked ? "" : `<div class="field"><span>Retour</span>${seg("divisible", [["once", divisibleLabels(loan.nature).once], ["several", divisibleLabels(loan.nature).several]], loan.divisible ? "several" : "once")}</div>`}
+        ${locked || loan.nature !== "money" ? "" : `<div class="field"><span>Remboursement</span>${seg("divisible", DIVISIBLE_OPTS, loan.divisible ? "several" : "once")}</div>`}
         <label class="field"><span>Ami</span>${friendSelect(loan.friendId)}</label>
         <div class="row">
           <label class="field"><span>Date du prêt</span><input name="lentDay" type="date" value="${esc(loan.lentDay)}"></label>
           <label class="field"><span>À rendre le</span><input name="dueDay" type="date" value="${esc(loan.dueDay || "")}"></label>
         </div>
         <label class="check"><input type="checkbox" name="notify" ${loan.notify !== false ? "checked" : ""}><span>Me prévenir en cas de retard</span></label>
-        <p class="hint">La signature de départ reste celle d’origine.</p>
+        <p class="hint">Le sens du prêt (${esc(dirLabel(loan).toLowerCase())}) et la signature de départ restent ceux d’origine.</p>
         <p class="form-error hidden" role="alert"></p>
       </form>`,
     footer: `<button class="btn btn-ghost" type="button" data-close>Annuler</button>
@@ -1172,7 +1437,7 @@ function openEditSheet(loan) {
           } else {
             const q = Math.max(1, Math.floor(Number(form.quantity.value) || 1));
             patch.quantity = q;
-            patch.divisible = q > 1 && radioValue(form, "divisible") === "several";
+            if (q < 2) patch.divisible = false;
           }
         }
         const batch = writeBatch(db);
@@ -1240,7 +1505,8 @@ function openFriendSheet(friend = null) {
           <h3 class="group-title">En cours <span class="count">${owes.open.length}</span></h3>
           ${owes.open.length ? `<div class="loan-list">${owes.open.sort(sortOpen).map(loanCard).join("")}</div>` : `<p class="muted">Rien en cours avec ${esc(friend.name)}.</p>`}
           <div class="friend-actions">
-            <a class="btn btn-ghost btn-small" href="#/nouveau?ami=${encodeURIComponent(friend.id)}"><i class="fa-solid fa-plus" aria-hidden="true"></i>Lui prêter quelque chose</a>
+            <a class="btn btn-ghost btn-small" href="#/nouveau?ami=${encodeURIComponent(friend.id)}"><i class="fa-solid fa-arrow-up" aria-hidden="true"></i>Lui prêter</a>
+            <a class="btn btn-ghost btn-small" href="#/nouveau?ami=${encodeURIComponent(friend.id)}&sens=emprunt"><i class="fa-solid fa-arrow-down" aria-hidden="true"></i>Lui emprunter</a>
             <button class="btn btn-danger-ghost btn-small" type="button" data-delete><i class="fa-solid fa-trash" aria-hidden="true"></i>Retirer de la liste</button>
           </div>
         </div>` : ""}`,
@@ -1294,7 +1560,7 @@ function notifBlock() {
     on: pushConfigured()
       ? "Activées sur cet appareil : un rappel chaque matin s’il y a des retours en retard, même appli fermée."
       : "Activées sur cet appareil : un rappel par jour s’il y a des retours en retard, à l’ouverture de l’appli.",
-    off: "Reçois un rappel quand un ami a dépassé la date de retour."
+    off: "Reçois un rappel quand une date de retour est dépassée, dans un sens comme dans l’autre."
   }[s];
   return `
     <div class="notif-card">
