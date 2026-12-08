@@ -6,7 +6,7 @@
 importScripts("./js/loans-core.js");
 
 const L = self.BCLoans;
-const SHELL = "bc-shell-v2";
+const SHELL = "bc-shell-v3";
 const SHELL_FILES = [
   "./", "./index.html", "./css/style.css", "./manifest.webmanifest", "./favicon.svg",
   "./js/app.js", "./js/firebase-config.js", "./js/loans-core.js", "./js/notifications.js",

@@ -1,43 +1,110 @@
 rules_version = '2';
 
-// Chaque compte ne lit et n'écrit que ses propres amis, prêts, signatures et appareils.
+// Bons Comptes : qui voit quoi.
+//
+// Les données sont rangées sous users/{uid}, mais on reconnaît une personne à son
+// adresse e-mail VÉRIFIÉE, pas à son uid : la même personne peut se connecter avec
+// Google et avec e-mail + mot de passe et obtenir deux uid différents.
+//
+//  - Auteur d'un prêt : uid du chemin, ou e-mail vérifié égal à ownerEmail.
+//    Il lit, modifie, supprime.
+//  - Ami du prêt : e-mail vérifié égal à sharedWith. Il lit le prêt, sa photo et
+//    ses signatures. Il n'enregistre un retour que s'il est le PRÊTEUR
+//    (prêt noté « J'emprunte » par l'auteur) : seul le prêteur dit que c'est rendu.
+//
 // La Cloud Function (Admin SDK) n'est pas soumise à ces règles.
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function isOwner(uid) {
-      return request.auth != null && request.auth.uid == uid;
+    function signedIn() { return request.auth != null; }
+    function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
+    // E-mail vérifié du compte connecté, en minuscules (null sinon)
+    function myEmail() {
+      return signedIn() && request.auth.token.email is string && request.auth.token.email_verified == true
+        ? request.auth.token.email.lower() : null;
     }
-    function str(v, max) {
-      return v is string && v.size() <= max;
+    function isEmail(e) { return myEmail() != null && e == myEmail(); }
+    function str(v, max) { return v is string && v.size() <= max; }
+    function optStr(d, k, max) { return !(k in d) || d[k] == null || str(d[k], max); }
+
+    // ownerEmail : absent, null, ou l'e-mail vérifié de celui qui écrit
+    function ownerEmailOk(d) { return !('ownerEmail' in d) || d.ownerEmail == null || isEmail(d.ownerEmail); }
+
+    function validLoan(d) {
+      return d.kind in ['loan', 'advance']
+        && (!('direction' in d) || d.direction in ['lent', 'borrowed'])
+        && d.nature in ['item', 'money']
+        && d.status in ['open', 'closed']
+        && str(d.title, 120) && d.title.size() > 0
+        && d.amount is int && d.amount >= 0
+        && d.quantity is int && d.quantity >= 1
+        && d.returns is list
+        && optStr(d, 'sharedWith', 254)
+        && optStr(d, 'ownerName', 80);
+    }
+
+    function loanAt(uid, loanId) {
+      return get(/databases/$(database)/documents/users/$(uid)/loans/$(loanId)).data;
+    }
+    function ownsLoan(uid, d) { return isOwner(uid) || ('ownerEmail' in d && isEmail(d.ownerEmail)); }
+    function sharedLoan(d) { return 'sharedWith' in d && isEmail(d.sharedWith); }
+    // L'ami est le prêteur quand l'auteur a noté « J'emprunte »
+    function friendIsLender(d) { return sharedLoan(d) && d.get('direction', 'lent') == 'borrowed'; }
+
+    // Requêtes « collection group » : mes prêts sous un autre uid, prêts partagés avec moi
+    match /{path=**}/loans/{loanId} {
+      allow read: if myEmail() != null
+        && (resource.data.get('ownerEmail', null) == myEmail() || resource.data.get('sharedWith', null) == myEmail());
+    }
+    // Mes amis enregistrés sous un autre uid (même e-mail)
+    match /{path=**}/friends/{friendId} {
+      allow read: if myEmail() != null && resource.data.get('ownerEmail', null) == myEmail();
     }
 
     match /users/{uid} {
-      allow read, write: if isOwner(uid);
+      // Profil minimal : e-mail vérifié et nom, utilisés par la Cloud Function
+      allow read: if isOwner(uid);
+      allow write: if isOwner(uid)
+        && optStr(request.resource.data, 'name', 80)
+        && (!('email' in request.resource.data) || request.resource.data.email == null || isEmail(request.resource.data.email));
 
       match /friends/{friendId} {
-        allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid)
+        allow read, delete: if isOwner(uid) || (resource != null && isEmail(resource.data.get('ownerEmail', null)));
+        allow create: if isOwner(uid)
           && str(request.resource.data.name, 80) && request.resource.data.name.size() > 0
-          && (!('email' in request.resource.data) || str(request.resource.data.email, 254));
+          && (!('email' in request.resource.data) || str(request.resource.data.email, 254))
+          && ownerEmailOk(request.resource.data);
+        allow update: if (isOwner(uid) || isEmail(resource.data.get('ownerEmail', null)))
+          && str(request.resource.data.name, 80) && request.resource.data.name.size() > 0
+          && (!('email' in request.resource.data) || str(request.resource.data.email, 254))
+          && (request.resource.data.get('ownerEmail', null) == resource.data.get('ownerEmail', null)
+              || ownerEmailOk(request.resource.data));
       }
 
       match /loans/{loanId} {
-        allow read, delete: if isOwner(uid);
-        allow create, update: if isOwner(uid)
-          && request.resource.data.kind in ['loan', 'advance']
-          && (!('direction' in request.resource.data) || request.resource.data.direction in ['lent', 'borrowed'])
-          && request.resource.data.nature in ['item', 'money']
-          && request.resource.data.status in ['open', 'closed']
-          && str(request.resource.data.title, 120) && request.resource.data.title.size() > 0
-          && request.resource.data.amount is int && request.resource.data.amount >= 0
-          && request.resource.data.quantity is int && request.resource.data.quantity >= 1
-          && request.resource.data.returns is list;
+        allow read: if ownsLoan(uid, resource.data) || sharedLoan(resource.data);
+        allow delete: if ownsLoan(uid, resource.data);
+        allow create: if isOwner(uid) && validLoan(request.resource.data) && ownerEmailOk(request.resource.data);
+
+        // L'auteur (quel que soit son uid) modifie librement, sans changer l'auteur
+        allow update: if ownsLoan(uid, resource.data)
+          && validLoan(request.resource.data)
+          && (request.resource.data.get('ownerEmail', null) == resource.data.get('ownerEmail', null)
+              || ownerEmailOk(request.resource.data));
+
+        // L'ami prêteur enregistre un retour, et rien d'autre
+        allow update: if friendIsLender(resource.data)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['returns', 'status', 'closedAt', 'updatedAt'])
+          && request.resource.data.returns is list
+          && request.resource.data.returns.size() == resource.data.returns.size() + 1
+          && request.resource.data.status in ['open', 'closed'];
 
         // Photos et signatures (data URL), une par document
         match /files/{fileId} {
-          allow read, delete: if isOwner(uid);
-          allow create, update: if isOwner(uid)
+          allow read: if ownsLoan(uid, loanAt(uid, loanId)) || sharedLoan(loanAt(uid, loanId));
+          allow delete: if ownsLoan(uid, loanAt(uid, loanId));
+          allow create, update: if (ownsLoan(uid, loanAt(uid, loanId))
+                || (friendIsLender(loanAt(uid, loanId)) && request.resource.data.type == 'signature'))
             && request.resource.data.type in ['photo', 'signature']
             && str(request.resource.data.data, 1000000);
         }

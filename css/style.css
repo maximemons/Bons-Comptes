@@ -308,6 +308,22 @@ fieldset { border: 0; margin: 0; padding: 0; min-width: 0; }
 .chip--soon { color: var(--soon); background: color-mix(in srgb, var(--soon) 12%, var(--surface)); }
 .chip--done { color: var(--done); background: color-mix(in srgb, var(--done) 12%, var(--surface)); }
 .chip--late { color: #fff; background: var(--late); }
+.chip--shared { color: var(--ink); background: var(--surface-2); margin-right: 4px; }
+.loan-main .chip + .chip { margin-left: 0; }
+
+/* Partage : qui voit le prêt, qui peut le déclarer rendu */
+.notice {
+  display: flex; gap: 10px; align-items: flex-start; margin: 0 0 14px;
+  padding: 12px 14px; border-radius: var(--r-lg); background: var(--surface-2);
+  color: var(--ink); font-size: .9rem; line-height: 1.45;
+}
+.notice > i { margin-top: 3px; color: var(--muted); }
+.notice strong { overflow-wrap: anywhere; }
+.notice--verify { flex-direction: column; border: 1px dashed var(--line); background: var(--surface); }
+.notice--verify p { margin: 0; }
+.notice--verify p i { margin-right: 6px; color: var(--muted); }
+.notice-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.account + .notice { margin-top: 14px; }
 
 /* Statut sous forme de pastille pleine */
 .stamp {

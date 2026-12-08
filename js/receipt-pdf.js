@@ -179,6 +179,14 @@ export async function buildReceiptPdf(r) {
     font("normal", 8); color(MUTED);
     pdf.text(clean(`Bons Comptes, reçu n° ${r.ref}`), M, H - 9);
     pdf.text(`Page ${p} sur ${pages}`, W - M, H - 9, { align: "right" });
+    // Lien cliquable vers l'appli, au centre
+    if (r.appUrl) {
+      const label = r.appUrl.replace(/^https?:\/\//, "").replace(/\/$/, "");
+      const tw = pdf.getTextWidth(label);
+      color(LENT);
+      pdf.text(label, W / 2 - tw / 2, H - 9);
+      pdf.link(W / 2 - tw / 2, H - 12, tw, 4, { url: r.appUrl });
+    }
   }
 
   return pdf.output("blob");

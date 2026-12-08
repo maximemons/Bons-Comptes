@@ -1,7 +1,11 @@
 // Bons Comptes : rappel push quotidien des retours en retard.
 // Chaque matin à 9 h (Europe/Paris), on cherche les prêts ouverts (consentis ou empruntés)
-// dont la date de retour est passée, on les regroupe par compte et on envoie un message aux appareils enregistrés
-// (users/{uid}/devices/{id}). Les jetons périmés sont supprimés au passage.
+// dont la date de retour est passée et on prévient :
+//  - l'auteur du prêt, sur tous ses comptes (même e-mail, uid différents : Google, e-mail…) ;
+//  - l'ami avec qui le prêt est partagé (sharedWith), s'il s'est connecté avec cet e-mail,
+//    avec le texte vu de son côté (sens inversé).
+// Les appareils sont rangés dans users/{uid}/devices/{id}, l'e-mail vérifié dans users/{uid}.email.
+// Les jetons périmés sont supprimés au passage.
 // Nécessite l'offre Blaze (Cloud Scheduler) ; le reste de l'appli fonctionne sans.
 
 const { onSchedule } = require("firebase-functions/v2/scheduler");
@@ -66,22 +70,70 @@ exports.lateReturnsReminder = onSchedule(
       .where("dueDay", "<", today)
       .get();
 
-    const byUser = new Map();
+    // Destinataires : "e:<email>" (toutes les connexions de cette personne) ou "u:<uid>"
+    // pour les prêts créés avant le partage (pas encore d'ownerEmail).
+    const buckets = new Map();
+    const add = (key, loan) => {
+      if (!buckets.has(key)) buckets.set(key, new Map());
+      buckets.get(key).set(loan.id, loan);
+    };
     snap.forEach(d => {
       const l = { id: d.id, ...d.data() };
-      if (l.notify === false || remaining(l) <= 0) return;
+      if (remaining(l) <= 0) return;
       const uid = d.ref.parent.parent.id;
-      if (!byUser.has(uid)) byUser.set(uid, []);
-      byUser.get(uid).push(l);
+      if (l.notify !== false) {
+        add(l.ownerEmail ? `e:${l.ownerEmail}` : `u:${uid}`, l);
+        if (l.ownerEmail) add(`u:${uid}`, l); // l'uid d'origine, même sans profil enregistré
+      }
+      if (l.sharedWith && l.sharedWith !== l.ownerEmail) {
+        // Vu par l'ami : le sens s'inverse et « l'ami », c'est l'auteur
+        add(`e:${l.sharedWith}`, {
+          ...l,
+          direction: l.direction === "borrowed" ? "lent" : "borrowed",
+          friendName: l.ownerName || String(l.ownerEmail || "").split("@")[0]
+        });
+      }
     });
 
+    // Une personne = l'ensemble de ses uid ; on fusionne les paquets qui se recoupent
+    const emailUids = new Map();
+    async function uidsFor(email) {
+      if (!emailUids.has(email)) {
+        const q = await db.collection("users").where("email", "==", email).get();
+        emailUids.set(email, q.docs.map(x => x.id));
+      }
+      return emailUids.get(email);
+    }
+    const people = new Map(); // uid principal → { uids:Set, loans:Map }
+    const owner = new Map();  // uid → uid principal
+    for (const [key, loans] of buckets) {
+      const uids = key.startsWith("e:") ? await uidsFor(key.slice(2)) : [key.slice(2)];
+      if (!uids.length) continue;
+      const roots = [...new Set(uids.map(u => owner.get(u)).filter(Boolean))];
+      const root = roots[0] || uids[0];
+      if (!people.has(root)) people.set(root, { uids: new Set(), loans: new Map() });
+      const p = people.get(root);
+      for (const other of roots.slice(1)) {
+        const o = people.get(other);
+        o.uids.forEach(u => { p.uids.add(u); owner.set(u, root); });
+        o.loans.forEach((v, k) => { if (!p.loans.has(k)) p.loans.set(k, v); });
+        people.delete(other);
+      }
+      uids.forEach(u => { p.uids.add(u); owner.set(u, root); });
+      // À l'auteur, son propre point de vue l'emporte sur celui « vu par l'ami »
+      loans.forEach((v, k) => { if (!p.loans.has(k) || key.startsWith("u:")) p.loans.set(k, v); });
+    }
+
     let sent = 0;
-    for (const [uid, loans] of byUser) {
-      const devices = await db.collection("users").doc(uid).collection("devices").get();
-      if (devices.empty) continue;
-      loans.sort((a, b) => (a.dueDay < b.dueDay ? -1 : 1));
+    for (const { uids, loans: loanMap } of people.values()) {
+      const devices = (await Promise.all([...uids].map(u => db.collection("users").doc(u).collection("devices").get())))
+        .flatMap(q => q.docs).filter(x => x.get("token"));
+      // Un même appareil peut être rangé sous deux uid : un seul message par jeton
+      const seen = new Set();
+      const docs = devices.filter(x => !seen.has(x.get("token")) && seen.add(x.get("token")));
+      if (!docs.length) continue;
+      const loans = [...loanMap.values()].sort((a, b) => (a.dueDay < b.dueDay ? -1 : 1));
       const data = messageFor(loans, today);
-      const docs = devices.docs.filter(x => x.get("token"));
       const res = await admin.messaging().sendEachForMulticast({
         tokens: docs.map(x => x.get("token")),
         data,
@@ -97,6 +149,6 @@ exports.lateReturnsReminder = onSchedule(
         return null;
       }));
     }
-    logger.info(`Rappels de retard : ${byUser.size} compte(s), ${sent} message(s) envoyé(s).`);
+    logger.info(`Rappels de retard : ${people.size} personne(s), ${sent} message(s) envoyé(s).`);
   }
 );

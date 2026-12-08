@@ -13,7 +13,7 @@ import {
   sendEmailVerification, updateProfile
 } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-auth.js";
 import {
-  collection, doc, onSnapshot, getDoc, getDocs, setDoc, updateDoc, writeBatch,
+  collection, collectionGroup, query, where, doc, onSnapshot, getDoc, getDocs, setDoc, updateDoc, writeBatch,
   arrayUnion, serverTimestamp
 } from "https://www.gstatic.com/firebasejs/11.0.0/firebase-firestore.js";
 
@@ -22,6 +22,9 @@ const L = globalThis.BCLoans;
 /* =========================================================
    Constantes
    ========================================================= */
+
+// Adresse publique de l'appli, rappelée dans les e-mails et le reçu PDF
+const APP_URL = "https://maximemons.github.io/Bons-Comptes/";
 
 const KINDS = { loan: "Prêt", advance: "Avance" };
 const NATURES = { item: "Objet", money: "Argent" };
@@ -37,7 +40,9 @@ const state = {
   user: null,
   friends: [],
   loans: [],
-  ready: { friends: false, loans: false },
+  ready: {},
+  // Ce que renvoie chaque écoute Firestore, avant fusion (voir subscribe)
+  raw: {},
   unsub: [],
   filter: "all",
   pads: [],
@@ -55,10 +60,20 @@ const plural = (n, one, many) => (Math.abs(n) < 2 ? one : many);
 
 const userCol = name => collection(db, "users", state.user.uid, name);
 const userDoc = (name, id) => doc(db, "users", state.user.uid, name, id);
-const fileDoc = (loanId, fileId) => doc(db, "users", state.user.uid, "loans", loanId, "files", fileId);
-const filesCol = loanId => collection(db, "users", state.user.uid, "loans", loanId, "files");
+// Un prêt ou un ami peut être rangé sous un autre compte (autre uid, même e-mail, ou ami
+// qui a noté le prêt) : on écrit toujours à son emplacement d'origine (_uid).
+const loanRef = loan => doc(db, "users", loan._uid, "loans", loan.id);
+const fileDoc = (loan, fileId) => doc(db, "users", loan._uid, "loans", loan.id, "files", fileId);
+const filesCol = loan => collection(db, "users", loan._uid, "loans", loan.id, "files");
+const friendRef = f => doc(db, "users", f._uid || state.user.uid, "friends", f.id);
 
 const myName = () => state.user?.displayName || (state.user?.email || "moi").split("@")[0];
+
+// On reconnaît une personne à son e-mail vérifié, pas à son uid : Google et e-mail + mot de
+// passe peuvent donner deux uid différents pour la même adresse.
+const normEmail = e => String(e || "").trim().toLowerCase();
+const myEmail = () => (state.user?.email && state.user.emailVerified ? normEmail(state.user.email) : null);
+const needsVerification = () => !!state.user?.email && !state.user.emailVerified;
 
 const dfLong = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "long", year: "numeric" });
 const dfShort = new Intl.DateTimeFormat("fr-FR", { day: "numeric", month: "short" });
@@ -88,6 +103,15 @@ function loanIcon(loan) {
   if (loan.kind === "advance") return "hand-holding-dollar";
   return loan.nature === "money" ? "money-bill-wave" : "box-open";
 }
+
+/* Qui a noté le prêt. "owner" : moi (sous n'importe lequel de mes comptes) ;
+   "friend" : un ami l'a noté avec mon e-mail, je le vois de mon point de vue (sens inversé). */
+const isMine = loan => loan._role !== "friend";
+const ownerLabel = loan => loan.ownerName || (loan.ownerEmail || "").split("@")[0] || "ton ami";
+// Seul le prêteur dit que c'est rendu. Sur un prêt que j'ai noté, je garde la main dans les deux
+// sens (en « J'emprunte », le prêteur signe sur mon téléphone) ; sur un prêt noté par un ami, il
+// faut que je sois le prêteur.
+const canRecordReturn = loan => isMine(loan) || !L.isBorrowed(loan);
 
 /* Le sens d'un prêt : "lent" (je prête, on me doit) ou "borrowed" (j'emprunte, je dois) */
 const isBorrowed = loan => L.isBorrowed(loan);
@@ -268,6 +292,8 @@ function bindFriendSelect(root, onChange) {
   update();
 }
 
+const newFriendData = f => ({ name: f.name, email: f.email || "", ownerEmail: myEmail(), createdAt: serverTimestamp() });
+
 function readFriend(root) {
   const v = $("select[name=friend]", root).value;
   if (v === "__new") {
@@ -357,10 +383,11 @@ function mountSignature(root, registry) {
    ========================================================= */
 
 const fileCache = new Map();
-function loadFile(loanId, fileId) {
-  const key = `${loanId}/${fileId}`;
+const fileKey = (loan, fileId) => `${loan._uid}/${loan.id}/${fileId}`;
+function loadFile(loan, fileId) {
+  const key = fileKey(loan, fileId);
   if (!fileCache.has(key)) {
-    fileCache.set(key, getDoc(fileDoc(loanId, fileId))
+    fileCache.set(key, getDoc(fileDoc(loan, fileId))
       .then(s => (s.exists() ? s.data().data : null))
       .catch(() => { fileCache.delete(key); return null; }));
   }
@@ -369,8 +396,8 @@ function loadFile(loanId, fileId) {
 
 function hydrateFiles(root) {
   $$("img[data-file]", root).forEach(async img => {
-    const [loanId, fileId] = img.dataset.file.split("/");
-    const src = await loadFile(loanId, fileId);
+    const [uid, id, fileId] = img.dataset.file.split("/");
+    const src = await loadFile({ _uid: uid, id }, fileId);
     if (src) { img.src = src; img.closest(".is-loading")?.classList.remove("is-loading"); }
     else img.closest(".is-loading")?.classList.add("is-missing");
   });
@@ -477,26 +504,172 @@ $("#btn-reset").addEventListener("click", async () => {
    Données
    ========================================================= */
 
+// Documents d'une requête, avec l'uid du compte qui les range
+const fromSnap = snap => snap.docs.map(d => ({ ...d.data(), id: d.id, _uid: d.ref.parent.parent.id }));
+
+// Cinq écoutes, fusionnées dans state.friends et state.loans :
+//  - ownFriends, ownLoans : ce qui est rangé sous l'uid connecté (marche même sans e-mail vérifié) ;
+//  - mailFriends, mailLoans : ce que j'ai noté sous un autre compte avec le même e-mail ;
+//  - sharedLoans : les prêts qu'un ami a notés avec mon e-mail.
 function subscribe() {
   state.unsub.forEach(u => u());
   state.unsub = [];
-  state.ready = { friends: false, loans: false };
+  state.ready = {};
+  state.raw = {};
+  const me = myEmail();
+  let warned = false;
 
-  state.unsub.push(onSnapshot(userCol("friends"), snap => {
-    state.friends = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    state.ready.friends = true;
-    rerender();
-  }, err => { console.error(err); toast("Lecture des amis impossible.", true); }));
+  const listen = (key, ref, errorText) => {
+    state.ready[key] = false;
+    state.raw[key] = [];
+    state.unsub.push(onSnapshot(ref, snap => {
+      state.raw[key] = fromSnap(snap);
+      state.ready[key] = true;
+      dataChanged();
+    }, err => {
+      console.error(key, err);
+      state.raw[key] = [];
+      state.ready[key] = true;
+      if (errorText && !warned) { warned = true; toast(errorText, true); }
+      dataChanged();
+    }));
+  };
 
-  state.unsub.push(onSnapshot(userCol("loans"), snap => {
-    state.loans = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    state.ready.loans = true;
-    syncLoans(state.loans.map(l => ({ ...l, friendName: friendName(l) })));
-    rerender();
-  }, err => { console.error(err); toast("Lecture des prêts impossible.", true); }));
+  listen("ownFriends", userCol("friends"), "Lecture des amis impossible.");
+  listen("ownLoans", userCol("loans"), "Lecture des prêts impossible.");
+  if (me) {
+    const shareError = "Les prêts partagés ne peuvent pas être lus : déploie les règles et index Firestore (firebase deploy --only firestore).";
+    listen("mailFriends", query(collectionGroup(db, "friends"), where("ownerEmail", "==", me)), shareError);
+    listen("mailLoans", query(collectionGroup(db, "loans"), where("ownerEmail", "==", me)), shareError);
+    listen("sharedLoans", query(collectionGroup(db, "loans"), where("sharedWith", "==", me)), shareError);
+  }
 }
 
-const dataReady = () => state.ready.friends && state.ready.loans;
+const dataReady = () => Object.keys(state.ready).length > 0 && Object.values(state.ready).every(Boolean);
+
+// Un prêt noté par un ami, vu de mon côté : le sens s'inverse et « l'ami », c'est son auteur.
+// Si l'auteur est dans ma liste d'amis (même e-mail), le prêt se range sous sa fiche.
+function friendView(l) {
+  const ownerEmail = normEmail(l.ownerEmail);
+  const known = ownerEmail && state.friends.find(f => normEmail(f.email) === ownerEmail);
+  return {
+    ...l,
+    _role: "friend",
+    direction: L.isBorrowed(l) ? "lent" : "borrowed",
+    friendId: known ? known.id : `@${ownerEmail}`,
+    friendName: ownerLabel(l),
+    friendEmail: ownerEmail,
+    notify: true
+  };
+}
+
+function mergeData() {
+  const r = state.raw;
+  const byPath = (lists, role) => {
+    const m = new Map();
+    lists.forEach(list => (list || []).forEach(x => m.set(`${x._uid}/${x.id}`, role ? { ...x, _role: role } : x)));
+    return m;
+  };
+  state.friends = [...byPath([r.ownFriends, r.mailFriends]).values()];
+  // Mes prêts passent après les prêts partagés : s'il y a doublon, c'est moi l'auteur
+  const loans = byPath([r.sharedLoans], "friend");
+  byPath([r.ownLoans, r.mailLoans], "owner").forEach((v, k) => loans.set(k, v));
+  state.loans = [...loans.values()].map(l => (l._role === "friend" ? friendView(l) : l));
+}
+
+function dataChanged() {
+  mergeData();
+  if (dataReady()) {
+    syncLoans(state.loans.map(l => ({ ...l, friendName: friendName(l) })));
+    backfill();
+  }
+  rerender();
+}
+
+// Les prêts et amis créés avant le partage reçoivent l'e-mail de leur auteur (ownerEmail),
+// son nom (ownerName) et l'e-mail de l'ami (sharedWith) : c'est ce qui permet de les retrouver
+// depuis un autre compte. Même chose quand l'e-mail d'un ami change.
+const fixing = new Set();
+function backfill() {
+  const me = myEmail();
+  const once = (key, run) => { if (!fixing.has(key)) { fixing.add(key); run().catch(e => console.warn("Mise à jour du partage", e)); } };
+  for (const l of state.loans) {
+    if (!isMine(l)) continue;
+    const f = friendById(l.friendId);
+    const email = f ? (f.email || "") : (l.friendEmail || "");
+    const want = { sharedWith: normEmail(email) || null };
+    if (f) want.friendEmail = email;
+    if (!l.ownerName) want.ownerName = myName();
+    if (me && !l.ownerEmail) want.ownerEmail = me;
+    const patch = {};
+    for (const [k, v] of Object.entries(want)) if ((l[k] ?? null) !== (v ?? null)) patch[k] = v;
+    if (Object.keys(patch).length) once(`${l._uid}/${l.id}:${JSON.stringify(patch)}`, () => updateDoc(loanRef(l), patch));
+  }
+  if (me) {
+    for (const f of state.friends) {
+      if (!f.ownerEmail && f._uid === state.user.uid) once(`f/${f.id}`, () => updateDoc(friendRef(f), { ownerEmail: me }));
+    }
+  }
+}
+
+// Profil minimal (users/{uid}) : la Cloud Function y trouve l'e-mail pour réunir les appareils
+// d'une même personne connectée sous plusieurs comptes.
+function writeProfile() {
+  if (!state.user) return;
+  setDoc(doc(db, "users", state.user.uid), { email: myEmail(), name: myName().slice(0, 80), seenAt: serverTimestamp() }, { merge: true })
+    .catch(e => console.warn("Profil", e));
+}
+
+// Après avoir cliqué le lien de confirmation : on relit le compte et on rafraîchit le jeton,
+// qui porte l'information « e-mail vérifié » lue par les règles Firestore.
+async function refreshVerification({ quiet = false } = {}) {
+  const u = auth.currentUser;
+  if (!u) return false;
+  try {
+    await u.reload();
+    if (!u.emailVerified) {
+      if (!quiet) toast("Adresse pas encore confirmée : clique le lien reçu par e-mail, puis réessaie.", true);
+      return false;
+    }
+    await u.getIdToken(true);
+    state.user = u;
+    writeProfile();
+    subscribe();
+    render();
+    if (!quiet) toast("Adresse confirmée : les prêts partagés avec toi arrivent.");
+    return true;
+  } catch (e) {
+    console.error(e);
+    if (!quiet) toast("Vérification impossible. Réessaie une fois en ligne.", true);
+    return false;
+  }
+}
+
+function verifyBanner() {
+  if (!needsVerification()) return "";
+  return `
+    <section class="notice notice--verify">
+      <p><i class="fa-solid fa-envelope-circle-check" aria-hidden="true"></i>
+        Confirme ton adresse <strong>${esc(state.user.email)}</strong> pour retrouver les prêts que tes amis ont notés avec elle.
+        Le lien de confirmation t’a été envoyé par e-mail.</p>
+      <div class="notice-actions">
+        <button class="btn btn-primary btn-small" type="button" data-verify="check">C’est fait</button>
+        <button class="btn btn-ghost btn-small" type="button" data-verify="send">Renvoyer l’e-mail</button>
+      </div>
+    </section>`;
+}
+
+function bindVerifyBanner(root) {
+  $$("[data-verify]", root).forEach(b => b.addEventListener("click", async () => {
+    b.disabled = true;
+    if (b.dataset.verify === "check") await refreshVerification();
+    else {
+      try { await sendEmailVerification(auth.currentUser); toast("E-mail de confirmation envoyé."); }
+      catch (e) { console.error(e); toast(e.code === "auth/too-many-requests" ? "Trop de demandes : patiente quelques minutes." : "Envoi impossible pour l’instant.", true); }
+    }
+    b.disabled = false;
+  }));
+}
 
 /* =========================================================
    Navigation
@@ -609,6 +782,7 @@ function loanCard(loan) {
       <span class="loan-main">
         <span class="loan-title">${esc(loan.title)}</span>
         <span class="loan-who">${who}</span>
+        ${isMine(loan) ? "" : `<span class="chip chip--shared"><i class="fa-solid fa-link" aria-hidden="true"></i>Noté par ${esc(ownerLabel(loan))}</span>`}
         ${dueChip(loan)}
       </span>
       <span class="loan-value">${value}</span>
@@ -663,19 +837,20 @@ function renderHome(view) {
   });
   const open = state.loans.filter(L.isOpen);
   if (!open.length) {
-    view.innerHTML = `
+    view.innerHTML = `${verifyBanner()}
       <section class="empty">
         <h2 class="display">Aucun prêt en cours.</h2>
         <p class="lead">Note ce que tu prêtes à tes proches et ce qu’ils te prêtent, objet ou argent. Celui qui reçoit signe au départ, celui qui récupère signe au retour.</p>
         <a class="btn btn-primary" href="#/nouveau"><i class="fa-solid fa-plus" aria-hidden="true"></i>Nouveau prêt</a>
       </section>`;
+    bindVerifyBanner(view);
     return;
   }
   const list = open.filter(l => matchFilter(l, state.filter));
   const late = list.filter(l => L.isLate(l)).sort(sortOpen);
   const current = list.filter(l => !L.isLate(l)).sort(sortOpen);
 
-  view.innerHTML = `
+  view.innerHTML = `${verifyBanner()}
     <div class="split">
       ${splitSide("lent", "On te doit", open.filter(l => !isBorrowed(l)))}
       ${splitSide("borrowed", "Tu dois", open.filter(isBorrowed))}
@@ -697,6 +872,7 @@ function renderHome(view) {
     state.filter = b.dataset.filter;
     render();
   }));
+  bindVerifyBanner(view);
 }
 
 /* =========================================================
@@ -746,7 +922,7 @@ function renderFriends(view) {
     view.innerHTML = `
       <section class="empty">
         <h2 class="display">Ta liste d’amis est vide.</h2>
-        <p class="lead">Ajoute les proches à qui tu prêtes et qui te prêtent. Leur e-mail sert à leur envoyer le récap d’un prêt.</p>
+        <p class="lead">Ajoute les proches à qui tu prêtes et qui te prêtent. Avec leur e-mail, ils retrouvent vos prêts en se connectant à Bons Comptes, et reçoivent le récap.</p>
         <button class="btn btn-primary" type="button" data-add><i class="fa-solid fa-user-plus" aria-hidden="true"></i>Ajouter un ami</button>
       </section>`;
     $("[data-add]", view).addEventListener("click", () => openFriendSheet());
@@ -930,16 +1106,17 @@ function renderNew(view, route) {
     btn.disabled = true;
     try {
       const loanId = newId();
+      const target = { _uid: state.user.uid, id: loanId };
       const sigId = newId();
       const batch = writeBatch(db);
       if (v.friend.isNew) {
-        batch.set(userDoc("friends", v.friend.id), { name: v.friend.name, email: v.friend.email || "", createdAt: serverTimestamp() });
+        batch.set(userDoc("friends", v.friend.id), newFriendData(v.friend));
       }
-      batch.set(fileDoc(loanId, sigId), { type: "signature", data: pad.toDataURL(), createdAt: serverTimestamp() });
+      batch.set(fileDoc(target, sigId), { type: "signature", data: pad.toDataURL(), createdAt: serverTimestamp() });
       let photoFileId = null;
       if (photo.image) {
         photoFileId = newId();
-        batch.set(fileDoc(loanId, photoFileId), { type: "photo", data: photo.image.full, createdAt: serverTimestamp() });
+        batch.set(fileDoc(target, photoFileId), { type: "photo", data: photo.image.full, createdAt: serverTimestamp() });
       }
       batch.set(userDoc("loans", loanId), {
         direction: v.direction,
@@ -953,6 +1130,10 @@ function renderNew(view, route) {
         friendId: v.friend.id,
         friendName: v.friend.name,
         friendEmail: v.friend.email || "",
+        // Partage : l'ami retrouve le prêt en se connectant avec cet e-mail ; l'auteur, avec le sien
+        sharedWith: normEmail(v.friend.email) || null,
+        ownerEmail: myEmail(),
+        ownerName: myName().slice(0, 80),
         lentDay: v.lentDay,
         dueDay: v.dueDay,
         notify: true,
@@ -1006,7 +1187,7 @@ function renderLoan(view, id) {
     <div class="${dirClass(loan)}">
     <section class="loan-hero">
       ${loan.photoFileId
-        ? `<figure class="hero-photo is-loading"><img data-file="${esc(loan.id)}/${esc(loan.photoFileId)}" alt="Photo : ${esc(loan.title)}"></figure>`
+        ? `<figure class="hero-photo is-loading"><img data-file="${esc(fileKey(loan, loan.photoFileId))}" alt="Photo : ${esc(loan.title)}"></figure>`
         : `<span class="hero-icon"><i class="fa-solid fa-${loanIcon(loan)}" aria-hidden="true"></i></span>`}
       <div>
         <span class="dir-pill"><i class="fa-solid fa-${dirIcon(loan)}" aria-hidden="true"></i>${esc(dirLabel(loan))}</span>
@@ -1015,6 +1196,8 @@ function renderLoan(view, id) {
         ${loan.description ? `<p class="lead">${esc(loan.description)}</p>` : ""}
       </div>
     </section>
+
+    ${shareNotice(loan)}
 
     <section class="balance ${late ? "is-late" : ""} ${open ? "" : "is-closed"}">
       <div class="balance-head">
@@ -1031,7 +1214,7 @@ function renderLoan(view, id) {
         ${back && open ? `Déjà ${loan.nature === "money" ? "remboursé" : "rendu"} : ${esc(L.fmtValue(loan, back))}.` : ""}
         ${open ? esc(dueLine(loan)) + "." : ""}
       </p>
-      ${open ? `<button class="btn btn-primary btn-block" type="button" data-return>
+      ${open && canRecordReturn(loan) ? `<button class="btn btn-primary btn-block" type="button" data-return>
           <i class="fa-solid fa-pen-nib" aria-hidden="true"></i>${loan.divisible ? "Enregistrer un retour" : (loan.nature === "money" ? "Marquer comme remboursé" : "Marquer comme rendu")}</button>` : ""}
     </section>
 
@@ -1053,7 +1236,7 @@ function renderLoan(view, id) {
         ${loan.signOut ? `
           <figure class="sig">
             ${loan.signOut.text ? `<blockquote>${esc(loan.signOut.text)}</blockquote>` : ""}
-            <div class="sig-img is-loading"><img data-file="${esc(loan.id)}/${esc(loan.signOut.fileId)}" alt="Signature de ${esc(loan.signOut.signedBy)}"></div>
+            <div class="sig-img is-loading"><img data-file="${esc(fileKey(loan, loan.signOut.fileId))}" alt="Signature de ${esc(loan.signOut.signedBy)}"></div>
             <figcaption>Signé par ${esc(loan.signOut.signedBy)}</figcaption>
           </figure>` : ""}
       </section>
@@ -1069,7 +1252,7 @@ function renderLoan(view, id) {
             ${r.note ? `<p class="return-note">${esc(r.note)}</p>` : ""}
             <figure class="sig">
               ${r.text ? `<blockquote>${esc(r.text)}</blockquote>` : ""}
-              <div class="sig-img is-loading"><img data-file="${esc(loan.id)}/${esc(r.fileId)}" alt="Signature de ${esc(r.signedBy)}"></div>
+              <div class="sig-img is-loading"><img data-file="${esc(fileKey(loan, r.fileId))}" alt="Signature de ${esc(r.signedBy)}"></div>
               <figcaption>Signé par ${esc(r.signedBy)}</figcaption>
             </figure>
           </div>`).join("") : `<p class="receipt-empty">Pas encore ${loan.nature === "money" ? "remboursé" : "rendu"}.</p>`}
@@ -1080,8 +1263,9 @@ function renderLoan(view, id) {
       <button class="btn btn-ghost btn-span" type="button" data-recap><i class="fa-solid fa-paper-plane" aria-hidden="true"></i>Envoyer le récap à ${esc(name)}</button>
       <button class="btn btn-ghost" type="button" data-pdf><i class="fa-solid fa-file-pdf" aria-hidden="true"></i>Télécharger le reçu PDF</button>
       <button class="btn btn-ghost" type="button" data-print><i class="fa-solid fa-print" aria-hidden="true"></i>Imprimer le reçu</button>
+      ${isMine(loan) ? `
       <button class="btn btn-ghost" type="button" data-edit><i class="fa-solid fa-pen" aria-hidden="true"></i>Modifier</button>
-      <button class="btn btn-danger-ghost" type="button" data-delete><i class="fa-solid fa-trash" aria-hidden="true"></i>Supprimer</button>
+      <button class="btn btn-danger-ghost" type="button" data-delete><i class="fa-solid fa-trash" aria-hidden="true"></i>Supprimer</button>` : ""}
     </div>
     </div>`;
 
@@ -1095,8 +1279,28 @@ function renderLoan(view, id) {
     finally { btn.disabled = false; }
   });
   $("[data-print]", view).addEventListener("click", () => window.print());
-  $("[data-edit]", view).addEventListener("click", () => openEditSheet(loan));
-  $("[data-delete]", view).addEventListener("click", () => deleteLoan(loan));
+  $("[data-edit]", view)?.addEventListener("click", () => openEditSheet(loan));
+  $("[data-delete]", view)?.addEventListener("click", () => deleteLoan(loan));
+}
+
+// Qui voit ce prêt, et qui peut le déclarer rendu
+function shareNotice(loan) {
+  const name = friendName(loan);
+  const word = loan.nature === "money" ? "remboursé" : "rendu";
+  let icon = "link", text;
+  if (!isMine(loan)) {
+    const owner = esc(name);
+    text = L.isBorrowed(loan)
+      ? `${owner} a noté ce prêt avec ton adresse e-mail. ${owner} est le prêteur : c’est à lui de le déclarer ${word}.`
+      : `${owner} a noté cet emprunt avec ton adresse e-mail. Tu es le prêteur : c’est toi qui le déclares ${word}, en signant.`;
+  } else if (loan.sharedWith) {
+    text = `${esc(name)} retrouve ce prêt dans Bons Comptes en se connectant avec <strong>${esc(loan.sharedWith)}</strong>.` +
+      (L.isBorrowed(loan) ? ` ${esc(name)} est le prêteur : il confirme le retour depuis son compte, ou en signant sur ton téléphone.` : "");
+  } else {
+    icon = "user-plus";
+    text = `Ajoute l’e-mail de ${esc(name)} (Amis) : il retrouvera ce prêt en se connectant à Bons Comptes.`;
+  }
+  return `<p class="notice"><i class="fa-solid fa-${icon}" aria-hidden="true"></i><span>${text}</span></p>`;
 }
 
 /* =========================================================
@@ -1145,7 +1349,8 @@ function makePdf(loan) {
     })),
     emptyReturns: `Pas encore ${loan.nature === "money" ? "remboursé" : "rendu"}.`,
     generatedOn: fmtDay(L.dayKey()),
-    loadFile: fileId => loadFile(loan.id, fileId)
+    appUrl: APP_URL,
+    loadFile: fileId => loadFile(loan, fileId)
   });
 }
 
@@ -1161,6 +1366,7 @@ function downloadBlob(blob, fileName) {
 }
 
 const ATTACHMENT_LINE = "Le reçu signé est en pièce jointe (PDF).";
+const APP_LINE = `Retrouve ce prêt sur Bons Comptes en te connectant avec cette adresse e-mail : ${APP_URL}`;
 
 function recapMessage(loan) {
   const name = friendName(loan);
@@ -1182,6 +1388,8 @@ function recapMessage(loan) {
       : "C’est tout bon, le compte est soldé. Merci !",
     ATTACHMENT_LINE,
     "",
+    APP_LINE,
+    "",
     "Les bons comptes font les bons amis 🙂",
     myName()
   ].filter(l => l !== null);
@@ -1190,6 +1398,15 @@ function recapMessage(loan) {
 
 const mailto = (to, subject, body) =>
   `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+
+// Un récap envoyé à un ami qui n'avait pas d'e-mail : on retient l'adresse, pour qu'il
+// retrouve le prêt en se connectant (le lien du message y mène).
+function rememberEmail(loan, to) {
+  if (!isMine(loan) || !to || friendEmail(loan)) return;
+  const f = friendById(loan.friendId);
+  if (f) setDoc(friendRef(f), { email: to }, { merge: true }).catch(e => console.warn(e));
+  updateDoc(loanRef(loan), { friendEmail: to, sharedWith: normEmail(to) }).catch(e => console.warn(e));
+}
 
 function openRecapSheet(loan) {
   const name = friendName(loan);
@@ -1236,8 +1453,9 @@ function openRecapSheet(loan) {
         const t = form.text;
         if (!withPdf()) t.value = t.value.replace(`\n${ATTACHMENT_LINE}`, "").replace(ATTACHMENT_LINE, "");
         else if (!t.value.includes(ATTACHMENT_LINE)) {
-          t.value = t.value.includes("\n\nLes bons comptes")
-            ? t.value.replace("\n\nLes bons comptes", `\n${ATTACHMENT_LINE}\n\nLes bons comptes`)
+          const anchor = t.value.includes(`\n\n${APP_LINE}`) ? `\n\n${APP_LINE}` : "\n\nLes bons comptes";
+          t.value = t.value.includes(anchor)
+            ? t.value.replace(anchor, `\n${ATTACHMENT_LINE}${anchor}`)
             : `${t.value}\n${ATTACHMENT_LINE}`;
         }
         update();
@@ -1261,6 +1479,7 @@ function openRecapSheet(loan) {
         const to = form.to.value.trim();
         const text = form.text.value;
         if (to && !validEmail(to)) { toast("Cette adresse e-mail n’est pas valide.", true); return; }
+        rememberEmail(loan, to);
         if (!withPdf()) {
           location.href = mailto(to, msg.subject, text);
           api.close();
@@ -1360,8 +1579,8 @@ function openReturnSheet(loan) {
         };
         const closed = v >= rem;
         const batch = writeBatch(db);
-        batch.set(fileDoc(loan.id, fileId), { type: "signature", data: pad.toDataURL(), createdAt: serverTimestamp() });
-        batch.update(userDoc("loans", loan.id), {
+        batch.set(fileDoc(loan, fileId), { type: "signature", data: pad.toDataURL(), createdAt: serverTimestamp() });
+        batch.update(loanRef(loan), {
           returns: arrayUnion(ret),
           status: closed ? "closed" : "open",
           closedAt: closed ? Date.now() : null,
@@ -1426,6 +1645,7 @@ function openEditSheet(loan) {
         const patch = {
           kind: radioValue(form, "kind"), title, description: form.description.value.trim(),
           friendId: friend.id, friendName: friend.name, friendEmail: friend.email || "",
+          sharedWith: normEmail(friend.email) || null,
           lentDay, dueDay, notify: form.notify.checked, updatedAt: serverTimestamp()
         };
         if (!locked) {
@@ -1441,12 +1661,12 @@ function openEditSheet(loan) {
           }
         }
         const batch = writeBatch(db);
-        if (friend.isNew) batch.set(userDoc("friends", friend.id), { name: friend.name, email: friend.email || "", createdAt: serverTimestamp() });
+        if (friend.isNew) batch.set(userDoc("friends", friend.id), newFriendData(friend));
         if (photo.changed) {
-          if (loan.photoFileId) batch.delete(fileDoc(loan.id, loan.photoFileId));
+          if (loan.photoFileId) batch.delete(fileDoc(loan, loan.photoFileId));
           if (photo.image) {
             const pid = newId();
-            batch.set(fileDoc(loan.id, pid), { type: "photo", data: photo.image.full, createdAt: serverTimestamp() });
+            batch.set(fileDoc(loan, pid), { type: "photo", data: photo.image.full, createdAt: serverTimestamp() });
             patch.photoFileId = pid;
             patch.photoThumb = photo.image.thumb;
           } else {
@@ -1454,7 +1674,7 @@ function openEditSheet(loan) {
             patch.photoThumb = null;
           }
         }
-        batch.update(userDoc("loans", loan.id), patch);
+        batch.update(loanRef(loan), patch);
         batch.commit().catch(e => { console.error(e); toast("Modification refusée par le serveur.", true); });
         toast("Prêt modifié");
         api.close();
@@ -1471,10 +1691,10 @@ async function deleteLoan(loan) {
   });
   if (!ok) return;
   try {
-    const files = await getDocs(filesCol(loan.id));
+    const files = await getDocs(filesCol(loan));
     const batch = writeBatch(db);
     files.forEach(f => batch.delete(f.ref));
-    batch.delete(userDoc("loans", loan.id));
+    batch.delete(loanRef(loan));
     await batch.commit();
     toast("Prêt supprimé");
     location.replace("#/");
@@ -1498,6 +1718,7 @@ function openFriendSheet(friend = null) {
       <form class="friend-form" novalidate>
         <label class="field"><span>Prénom ou nom</span><input name="name" maxlength="80" value="${esc(friend?.name || "")}" required autocomplete="off"></label>
         <label class="field"><span>E-mail <em>(facultatif)</em></span><input name="email" type="email" maxlength="254" value="${esc(friend?.email || "")}" autocomplete="off"></label>
+        <p class="hint">Avec cet e-mail, ton ami retrouve vos prêts en se connectant à Bons Comptes (Google ou e-mail).</p>
         <p class="form-error hidden" role="alert"></p>
       </form>
       ${friend ? `
@@ -1521,10 +1742,14 @@ function openFriendSheet(friend = null) {
         err.classList.add("hidden");
         if (!name) { err.textContent = "Indique un prénom ou un nom."; err.classList.remove("hidden"); return; }
         if (!validEmail(email)) { err.textContent = "Cette adresse e-mail n’est pas valide."; err.classList.remove("hidden"); return; }
-        const id = friend?.id || newId();
-        setDoc(userDoc("friends", id), { name, email, ...(friend ? {} : { createdAt: serverTimestamp() }) }, { merge: true })
-          .catch(e => { console.error(e); toast("Enregistrement refusé par le serveur.", true); });
-        toast(friend ? "Ami modifié" : `${name} ajouté à tes amis`);
+        // Les prêts de cet ami suivent son nouvel e-mail (sharedWith) grâce à backfill()
+        const write = friend
+          ? setDoc(friendRef(friend), { name, email }, { merge: true })
+          : setDoc(userDoc("friends", newId()), newFriendData({ name, email }));
+        write.catch(e => { console.error(e); toast("Enregistrement refusé par le serveur.", true); });
+        toast(friend
+          ? (normEmail(email) !== normEmail(friend.email) && email ? `${name} retrouvera ses prêts en se connectant avec ${email}` : "Ami modifié")
+          : `${name} ajouté à tes amis`);
         api.close();
       };
       $("[data-save]", api.el).addEventListener("click", save);
@@ -1540,7 +1765,7 @@ function openFriendSheet(friend = null) {
         });
         if (!ok) return;
         const batch = writeBatch(db);
-        batch.delete(userDoc("friends", friend.id));
+        batch.delete(friendRef(friend));
         batch.commit().catch(e => { console.error(e); toast("Suppression impossible.", true); });
         toast(`${friend.name} retiré de tes amis`);
       });
@@ -1583,6 +1808,9 @@ function openAccountSheet() {
         <span class="avatar avatar--lg">${u.photoURL ? `<img src="${esc(u.photoURL)}" alt="" referrerpolicy="no-referrer">` : esc(initials(myName()))}</span>
         <div><strong>${esc(myName())}</strong><span class="muted">${esc(u.email || "")}</span></div>
       </div>
+      <p class="notice"><i class="fa-solid fa-${myEmail() ? "link" : "envelope"}" aria-hidden="true"></i><span>${myEmail()
+        ? `Tes amis qui notent un prêt avec <strong>${esc(u.email)}</strong> le retrouvent ici, que tu te connectes avec Google ou par e-mail.`
+        : u.email ? "Confirme ton adresse e-mail (lien reçu à l’inscription) pour retrouver les prêts que tes amis ont notés avec elle." : "Ce compte n’a pas d’adresse e-mail : les prêts partagés ne peuvent pas s’y retrouver."}</span></p>
       <label class="field"><span>Nom affiché sur les reçus</span><input name="displayName" maxlength="60" value="${esc(u.displayName || "")}"></label>
       <div data-notif-zone>${notifBlock()}</div>`,
     footer: `<button class="btn btn-danger-ghost" type="button" data-logout><i class="fa-solid fa-right-from-bracket" aria-hidden="true"></i>Se déconnecter</button>
@@ -1608,7 +1836,19 @@ function openAccountSheet() {
       $("[data-save]", api.el).addEventListener("click", async () => {
         const name = $("input[name=displayName]", api.el).value.trim();
         if (name && name !== u.displayName) {
-          try { await updateProfile(u, { displayName: name }); renderAccountBits(); toast("Nom enregistré"); }
+          try {
+            await updateProfile(u, { displayName: name });
+            renderAccountBits();
+            writeProfile();
+            // Le nom vu par les amis sur les prêts partagés
+            const mine = state.loans.filter(l => isMine(l) && l.ownerName !== name);
+            for (let i = 0; i < mine.length; i += 400) {
+              const batch = writeBatch(db);
+              mine.slice(i, i + 400).forEach(l => batch.update(loanRef(l), { ownerName: name }));
+              batch.commit().catch(e => console.warn(e));
+            }
+            toast("Nom enregistré");
+          }
           catch { toast("Enregistrement impossible.", true); return; }
         }
         api.close();
@@ -1654,8 +1894,11 @@ onAuthStateChanged(auth, user => {
   renderAccountBits();
   subscribe();
   render();
+  writeProfile();
   registration();
   refreshPush();
+  // Le lien de confirmation a peut-être été cliqué depuis la dernière visite
+  if (needsVerification()) refreshVerification({ quiet: true });
 });
 
 getRedirectResult(auth).catch(err => { console.error(err); showLoginError(err); });
